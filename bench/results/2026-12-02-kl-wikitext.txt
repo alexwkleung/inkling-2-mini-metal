@@ -1,5 +1,5 @@
 # 2026-12-02 19:01:51 reference: Q8_0, stock, CPU
-0.55.580.655 I perplexity: saving all logits to /Volumes/SanDisk/llm-models/gguf/Inkling-2-Mini/kld/wikitext-run/q8ref-wikitext.kld
+0.55.580.655 I perplexity: saving all logits to <outdir>/q8ref-wikitext.kld
 0.55.580.669 I perplexity: tokenizing the input ..
 0.56.141.271 I perplexity: tokenization took 560.597 ms
 0.56.141.434 I perplexity: calculating perplexity over 6 chunks, n_ctx=2048, batch_size=512, n_seq=1
