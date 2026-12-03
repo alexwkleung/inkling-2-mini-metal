@@ -55,8 +55,38 @@ EFFORT=low ./serve.sh      # fewer reasoning tokens per turn (template default i
 ```
 
 Needs: Xcode command-line tools, cmake, Python 3 with numpy (for `make-gguf.sh build` only), and the `hf` CLI.
-On a 16 GB Mac, close browsers before serving at 32k. At 64k it sits at the 14 GiB GPU wired limit and needs
-`sudo sysctl iogpu.wired_limit_mb=14336`.
+On a 16 GB Mac, close browsers before serving at 32k, and see [GPU memory limit](#gpu-memory-limit) before 64k.
+
+## GPU memory limit
+
+macOS caps how much memory the GPU may wire. On a 16 GB Mac the default is ~12.7 GB (`iogpu.wired_limit_mb`
+= 0). Every measurement here was taken with it raised to **14 GiB** (14336 MB). That leaves ~2 GB for macOS.
+It is a ceiling, not a reservation: nothing is held while no model is loaded.
+
+| ctx (q8_0 KV) | wired, measured | default limit enough? |
+|---|---|---|
+| 32k | 11.07 GiB peak, filled | probably (under ~12.7 GB), but not tested at the default |
+| 64k | ~12.4 GiB empty, up to ~13.4 with checkpoints | **no**: raise it, reboot, close other apps first |
+
+```sh
+# one session (resets at reboot)
+sudo sysctl iogpu.wired_limit_mb=14336
+sudo sysctl iogpu.wired_limit_mb=0          # back to the default
+
+# every boot: install the LaunchDaemon in extras/
+sudo cp extras/com.local.iogpu-wired-limit.plist /Library/LaunchDaemons/
+sudo chown root:wheel /Library/LaunchDaemons/com.local.iogpu-wired-limit.plist
+sudo chmod 644 /Library/LaunchDaemons/com.local.iogpu-wired-limit.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/com.local.iogpu-wired-limit.plist
+sysctl iogpu.wired_limit_mb                 # -> 14336
+
+# remove it
+sudo launchctl bootout system /Library/LaunchDaemons/com.local.iogpu-wired-limit.plist
+sudo rm /Library/LaunchDaemons/com.local.iogpu-wired-limit.plist
+```
+
+When it is too tight, the failure is a beachballed machine (memory pressure), not a clean error.
+Watch `sysctl kern.memorystatus_level`: single digits mean nothing else will run.
 
 ## Layout
 
