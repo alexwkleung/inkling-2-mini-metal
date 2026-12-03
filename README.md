@@ -100,10 +100,12 @@ macOS caps how much memory the GPU may wire. On a 16 GB Mac the default is ~12.7
 = 0). Every measurement here was taken with it raised to **14 GiB** (14336 MB). That leaves ~2 GB for macOS.
 It is a ceiling, not a reservation: nothing is held while no model is loaded.
 
-| ctx (q8_0 KV) | wired, measured | default limit enough? | verdict |
+| ctx (KV) | wired, measured | default limit enough? | verdict |
 |---|---|---|---|
-| 32k | 11.07 GiB peak, filled | probably (under ~12.7 GB), but not tested at the default | **recommended**: comfortable, even with other apps open |
-| 64k | ~12.4 GiB empty, up to ~13.4 with checkpoints | **no** | **not recommended**: at the 14 GiB wall; needs the raised limit, a fresh reboot and other apps closed, and a fresh ~60k prompt takes ~13–15 min to prefill |
+| 24k (f16) | 11.42 GiB, 23k filled | probably, but not tested at the default | fine; f16 is ~2.7% faster at short context: `KVQ=0 ./serve.sh 24576` |
+| 32k (f16) | 11.70 GiB peak, filled | probably, but not tested at the default | works, but q8_0 is better here on every axis (FINDINGS) |
+| 32k (q8_0) | 11.07 GiB peak, filled | probably (under ~12.7 GB), but not tested at the default | **recommended**: comfortable, even with other apps open |
+| 64k (q8_0) | ~12.4 GiB empty, up to ~13.4 with checkpoints | **no** | **not recommended**: at the 14 GiB wall; needs the raised limit, a fresh reboot and other apps closed, and a fresh ~60k prompt takes ~13–15 min to prefill |
 
 ```sh
 # one session (resets at reboot)

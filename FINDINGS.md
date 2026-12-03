@@ -92,6 +92,8 @@ The expert tensors are unsloth's bytes, unchanged.
   context and nothing at depth. At 32k it is better on every axis: 11.07 GiB wired (f16 11.70), memory level
   min 11 (9), prefill 92 t/s (85). Use it above ~24k. q8_0 FA is only 3–7% slower than f16 in **time**; the
   "half the GB/s" figure is because it reads half the bytes.
+- f16 KV is fine up to ~24k: 11.42 GiB wired with 23k filled, prefill 108 t/s (2026-11-21, post-reboot).
+  The first served setting was 16k f16; q8_0 at 32k replaced it once q8_0 measured free.
 - The depth cost is ~14–18 ms/token at 23k, mostly attention bandwidth: f16 FA already reaches ~87 GB/s.
 - Weights are wired after load, so serving does not read the GGUF again. Disk location only affects load time.
 - 64k with q8_0 KV starts at ~12.4 GiB wired. It runs, at the 14 GiB wall; reboot and close other apps first.
