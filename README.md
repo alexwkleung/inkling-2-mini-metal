@@ -67,6 +67,7 @@ On a 16 GB Mac, close browsers before serving at 32k. At 64k it sits at the 14 G
 | `build.sh` | fetch BASE (shallow), apply the series, build |
 | `make-gguf.sh` | `fetch` the published GGUF, or `build` it: `tools/retype-nvfp4.py`, then `llama-quantize` with `quant/a6c16.tensors` |
 | `serve.sh` | llama-server with the settings used in practice |
+| `extras/com.local.iogpu-wired-limit.plist` | LaunchDaemon that raises the GPU wired limit to 14 GiB at boot |
 | `tools/retype-nvfp4.py` | NVFP4 → IQ4_NL in place (same 4.5 bpw and byte offsets; Metal's NVFP4 matmul is 33% slower) |
 | `tools/recipe.py` | writes an anchored per-tensor `--tensor-type-file` that pins every tensor and applies overrides |
 | `tools/ink-bytes.py` | bytes read per token and ideal ms/token from per-type op rates; prices a quant before you build it |
