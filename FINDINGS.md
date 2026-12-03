@@ -47,7 +47,7 @@ The 13.21 → 14.18 pair is one interleaved A/B. Each later row's gain also come
 (README patch table), but the absolute numbers in this column were measured in different sessions and machine
 states, so they are indicative only.
 
-**Against stock, measured 2026-12-02** (post-reboot, swap 0, Chrome/Nori closed; interleaved SRPPRSSRPPRS, 45 s
+**Against stock, measured 2026-12-02** (post-reboot, swap 0, browser and media apps closed; interleaved SRPPRSSRPPRS, 45 s
 cooldowns; `bench/baseline-vs-stock.sh`, raw in `bench/results/2026-12-02-stock-vs-recipe.txt`):
 
 | arm | decode tg64, 4 runs | mean | prefill pp512 |
@@ -109,7 +109,7 @@ next-token logprobs, not by greedy text: two fresh prefills at temperature 0 alr
 
 | idea | result |
 |---|---|
-| 2 loop passes instead of 3 | KL 0.83, PPL 6.4 → 14.3. The loop count is load-bearing |
+| 2 loop passes instead of 3 | KL 0.83, PPL 6.4 → 14.3. The model needs all 3 passes |
 | re-quantize experts from the Q8_0 ourselves | same types 2x worse than unsloth's (KL 0.149). Unsloth quantized from the original NVFP4/MXFP8 with per-expert scales. Q2_0 gate_up: KL 0.74 |
 | Q2_K gate_up | +0.83 GiB; does not fit 24k |
 | repacked IQ2_S weight layout | speed-of-light prototype −9% on IQ2_S = ~1.5% of decode |
