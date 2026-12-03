@@ -10,7 +10,8 @@ active, middle 12 of 24 blocks run 3x) fast on a base Apple M2 with 16 GB unifie
   [`alexwkleung/Inkling-2-Mini-Metal-GGUF`](https://huggingface.co/alexwkleung/Inkling-2-Mini-Metal-GGUF)
 - **Method**: how every change was measured and gated ([`FINDINGS.md`](FINDINGS.md))
 
-Status: personal project, tuned to one machine (MacBook Air M2, 16 GB, fanless, macOS 26). The fused ops have
+This was ported out of a personal local LLM setup, so it is tuned to one machine (MacBook Air M2, 16 GB,
+fanless, macOS 26). The fused ops have
 CPU reference implementations and pass `test-backend-ops`, but only Metal on a base M2 has been benchmarked.
 
 ## Results
