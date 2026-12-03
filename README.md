@@ -1,4 +1,4 @@
-# Inkling-2-Mini on a 16 GB M2 Air (Metal)
+# Inkling-2-Mini recipe for a 16 GB M2 MacBook Air
 
 A reproducible recipe for running Thinking Machines' **Inkling-2-Mini** (looped MoE, 26.2B total / 3.4B
 active, middle 12 of 24 blocks run 3x) fast on a base Apple M2 with 16 GB unified memory, through llama.cpp:
