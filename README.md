@@ -3,12 +3,12 @@
 A reproducible recipe for running Thinking Machines' **Inkling-2-Mini** (looped MoE, 26.2B total / 3.4B
 active, middle 12 of 24 blocks run 3x) fast on a base Apple M2 with 16 GB unified memory, through llama.cpp:
 
-- **engine**: upstream llama.cpp pinned at [`BASE`](BASE) + 16 patches ([`patches/`](patches/)): fused Metal ops
+- **Engine**: upstream llama.cpp pinned at [`BASE`](BASE) + 16 patches ([`patches/`](patches/)): fused Metal ops
   for Inkling's graph, a faster IQ mat-vec split, base-M2 flash-attention tuning rows, and mid-prompt
   checkpoints for agent harnesses
-- **weights**: unsloth's UD-Q2_K_XL with three tensor re-types (`a6c16`), published at
+- **Weights**: unsloth's UD-Q2_K_XL with three tensor re-types (`a6c16`), published at
   [`alexwkleung/Inkling-2-Mini-Metal-GGUF`](https://huggingface.co/alexwkleung/Inkling-2-Mini-Metal-GGUF)
-- **method**: how every change was measured and gated ([`FINDINGS.md`](FINDINGS.md))
+- **Method**: how every change was measured and gated ([`FINDINGS.md`](FINDINGS.md))
 
 Status: personal project, tuned to one machine (MacBook Air M2, 16 GB, fanless, macOS 26). The fused ops have
 CPU reference implementations and pass `test-backend-ops`, but only Metal on a base M2 has been benchmarked.
