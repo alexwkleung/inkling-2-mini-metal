@@ -73,7 +73,17 @@ Use the bench numbers to compare builds, and the last row to plan sessions.
 EFFORT=low ./serve.sh      # recommended: fewer reasoning tokens per turn (template default is 0.9 = high)
 ```
 
-Needs: Xcode command-line tools, cmake, Python 3 with numpy (for `make-gguf.sh build` only), and the `hf` CLI.
+Requirements:
+
+| what | for | install |
+|---|---|---|
+| Apple Silicon Mac, 16 GB+ | running it | tested on a base M2 / 16 GB, macOS 26 |
+| Xcode command-line tools (clang, git) | `build.sh` | `xcode-select --install` |
+| cmake | `build.sh` | `brew install cmake` |
+| `hf` CLI | `make-gguf.sh` (downloads) | `pip install -U huggingface_hub` |
+| Python 3 + numpy | `make-gguf.sh build` only | `pip install numpy` |
+| ~10 GiB disk (~26 GiB peak for `make-gguf.sh build`) | build tree + model | — |
+
 **Context: 32k is the recommended maximum on a 16 GB Mac.** It is the highest setting that stays comfortable in daily
 use, even with other apps open, and it is `serve.sh`'s default. 64k loads but is not recommended: see
 [GPU memory limit](#gpu-memory-limit).
