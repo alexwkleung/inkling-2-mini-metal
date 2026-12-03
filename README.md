@@ -55,7 +55,9 @@ EFFORT=low ./serve.sh      # fewer reasoning tokens per turn (template default i
 ```
 
 Needs: Xcode command-line tools, cmake, Python 3 with numpy (for `make-gguf.sh build` only), and the `hf` CLI.
-On a 16 GB Mac, close browsers before serving at 32k, and see [GPU memory limit](#gpu-memory-limit) before 64k.
+**Context: 32k is the recommended maximum on a 16 GB Mac.** It is the highest setting that stays comfortable in daily
+use, even with other apps open, and it is `serve.sh`'s default. 64k loads but is not recommended: see
+[GPU memory limit](#gpu-memory-limit).
 
 ## GPU memory limit
 
@@ -63,10 +65,10 @@ macOS caps how much memory the GPU may wire. On a 16 GB Mac the default is ~12.7
 = 0). Every measurement here was taken with it raised to **14 GiB** (14336 MB). That leaves ~2 GB for macOS.
 It is a ceiling, not a reservation: nothing is held while no model is loaded.
 
-| ctx (q8_0 KV) | wired, measured | default limit enough? |
-|---|---|---|
-| 32k | 11.07 GiB peak, filled | probably (under ~12.7 GB), but not tested at the default |
-| 64k | ~12.4 GiB empty, up to ~13.4 with checkpoints | **no**: raise it, reboot, close other apps first |
+| ctx (q8_0 KV) | wired, measured | default limit enough? | verdict |
+|---|---|---|---|
+| 32k | 11.07 GiB peak, filled | probably (under ~12.7 GB), but not tested at the default | **recommended**: comfortable, even with other apps open |
+| 64k | ~12.4 GiB empty, up to ~13.4 with checkpoints | **no** | **not recommended**: at the 14 GiB wall; needs the raised limit, a fresh reboot and other apps closed, and a fresh ~60k prompt takes ~13–15 min to prefill |
 
 ```sh
 # one session (resets at reboot)
