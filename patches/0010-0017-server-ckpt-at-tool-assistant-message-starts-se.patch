@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alex Leung <alexleung25@outlook.com>
+Date: Wed, 2 Dec 2026 17:31:09 -0700
+Subject: [PATCH 10/16] 0017-server-ckpt-at-tool-assistant-message-starts:
+ server: LLAMA_CKPT_ALL_MSGS=1 -- mid-prompt checkpoints at
+
+---
+ common/chat.h                   | 18 ++++++++++++++++++
+ tools/server/server-context.cpp | 12 ++++++++++--
+ 2 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/common/chat.h b/common/chat.h
+index ca324d81..a1bdfece 100644
+--- a/common/chat.h
++++ b/common/chat.h
+@@ -191,6 +191,24 @@ struct common_chat_msg_spans {
+         return false;
+     }
+ 
++    // checkpoint candidate: a user-message start, or (all_roles) any non-system message start.
++    // all_roles lets an agentic prompt -- one user message, then assistant/tool turns -- get
++    // mid-prompt checkpoints at the tool/assistant boundaries a harness later rewrites.
++    bool is_checkpoint_start(int32_t pos, bool all_roles) const {
++        for (auto it = spans.begin(); it != spans.end(); ++it) {
++            if (pos != (int32_t) it->pos) {
++                continue;
++            }
++            if (it->role == COMMON_CHAT_ROLE_USER) {
++                return true;
++            }
++            if (all_roles && (it->role == COMMON_CHAT_ROLE_TOOL || it->role == COMMON_CHAT_ROLE_ASSISTANT)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
+     int32_t last_user_message_pos() const {
+         for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
+             if (it->role == COMMON_CHAT_ROLE_USER) {
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 89f884e6..f540ad7f 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -22,6 +22,14 @@
+ #include "speculative.h"
+ #include "mtmd.h"
+ #include "mtmd-helper.h"
++#include <cstdlib>
++
++// LLAMA_CKPT_ALL_MSGS=1: also create mid-prompt context checkpoints at tool and assistant message
++// starts, not only user ones (spacing still -cms, count still -ctxcp). Local patch.
++static bool ckpt_all_msgs() {
++    static const bool v = [] { const char * e = std::getenv("LLAMA_CKPT_ALL_MSGS"); return e && std::atoi(e) != 0; }();
++    return v;
++}
+ #include "base64.hpp"
+ 
+ #include <algorithm>
+@@ -4441,7 +4449,7 @@ private:
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
++                        if (do_checkpoint && spans.is_checkpoint_start(slot.prompt.n_tokens(), ckpt_all_msgs())) {
+                             const auto pos = slot.prompt.n_tokens();
+                             const auto & checkpoints = slot.prompt.checkpoints;
+ 
+@@ -4479,7 +4487,7 @@ private:
+ 
+                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+ 
+-                    const bool is_user_start = spans.is_user_start(n_tokens_start);
++                    const bool is_user_start = spans.is_checkpoint_start(n_tokens_start, ckpt_all_msgs());
+                     const bool is_last_user_message = n_tokens_start == last_user_pos;
+ 
+                     // entire prompt has been processed

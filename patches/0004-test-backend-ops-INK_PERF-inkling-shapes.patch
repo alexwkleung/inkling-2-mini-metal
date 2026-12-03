@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alex Leung <alexleung25@outlook.com>
+Date: Wed, 2 Dec 2026 17:30:32 -0700
+Subject: [PATCH 04/16] test-backend-ops-INK_PERF-inkling-shapes
+
+---
+ tests/test-backend-ops.cpp | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index a0268b63..99309708 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -14150,6 +14150,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     std::vector<std::unique_ptr<test_case>> test_cases;
+ 
++    // LOCAL (inkling): INK_PERF=1 -> only Inkling-2-Mini's decode matmul shapes. Experts: 128 x top-8,
++    // gate_up 2304 -> 2304 (2 x 1152), down 1152 -> 2304; the dense case reads the same weights as 8 experts.
++    if (getenv("INK_PERF")) {
++        const char * tl = getenv("INK_PERF_TYPES");
++        std::vector<ggml_type> types;
++        for (ggml_type t : {GGML_TYPE_Q2_K, GGML_TYPE_Q2_0, GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
++                            GGML_TYPE_IQ3_XXS, GGML_TYPE_Q3_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_MXFP4, GGML_TYPE_Q4_K,
++                            GGML_TYPE_Q4_0, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32}) {
++            if (!tl || strstr(tl, ggml_type_name(t))) types.push_back(t);
++        }
++        const int bs = getenv("INK_PERF_BS") ? atoi(getenv("INK_PERF_BS")) : 1;
++        for (ggml_type t : types) {
++            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 128, 8, false, 2304, bs, 2304));
++            if (1152 % ggml_blck_size(t) == 0) {
++                test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 128, 8, false, 2304, bs, 1152));
++            }
++            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 8*2304, bs, 2304, {1, 1}, {1, 1}));
++            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 3072, bs, 2304, {1, 1}, {1, 1}));
++        }
++        return test_cases;
++    }
++
+     test_cases.emplace_back(new test_timestep_embedding());
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 1, 10000));

@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alex Leung <alexleung25@outlook.com>
+Date: Wed, 2 Dec 2026 17:31:09 -0700
+Subject: [PATCH 09/16] 
+ 0016-local-FA-vec-eval-cases-at-Inkling-2-Mini-s-decode-s: local: FA vec eval
+ cases at Inkling-2-Mini's decode shape (dk
+
+---
+ tests/test-backend-ops.cpp | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index db027c02..be5c2c36 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -14259,6 +14259,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             }
+         }
+     }
++    // LOCAL (inkling): FA vec GQA head grouping (dk = dv = 128, G = 3). Per-head masks catch a wrong head index;
++    // kv 1000 exercises the kvpad branch; nr23[1] = 2 the ne3 > 1 path; mask=false the unmasked branch.
++    for (ggml_type kt : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
++        for (int64_t kv : {1280, 1000}) {
++            for (int64_t nb : {1, 2}) {
++                for (int64_t mh : {1, 24}) {
++                    for (std::array<int32_t, 4> pm : {std::array<int32_t, 4>{0, 1, 2, 3}, std::array<int32_t, 4>{0, 2, 1, 3}}) {
++                        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32,
++                            kt, kt, pm, true, false, 0, 0, mh));
++                    }
++                }
++            }
++            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, 1, false, false, 0.0f, 0.0f, GGML_PREC_F32, kt, kt));
++            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {3, 2}, kv, 1, true, false, 0.0f, 0.0f, GGML_PREC_F32, kt, kt));
++        }
++    }
+     // LOCAL (inkling)
+     for (ggml_type wt : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+         for (int64_t nt : {1, 3, 33}) {

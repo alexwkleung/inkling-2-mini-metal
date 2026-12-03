@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alex Leung <alexleung25@outlook.com>
+Date: Wed, 2 Dec 2026 17:30:32 -0700
+Subject: [PATCH 02/16] metal-per-op-gpu-profiler-env-GGML_METAL_PROFILE
+
+---
+ ggml/src/ggml-metal/ggml-metal-context.m | 50 ++++++++++++++++++++++++
+ 1 file changed, 50 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index e12c55a3..25ad6aef 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -500,6 +500,56 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+     @autoreleasepool {
+         ctx->gf = gf;
+ 
++        // LOCAL PROFILING HACK (not for upstream): GGML_METAL_PROFILE=1 runs every (fused) op in its own command
++        // buffer, synchronously, and accumulates GPU time per op label. Prints one summary per graph to stderr.
++        static int prof = -1;
++        if (prof < 0) { const char * v = getenv("GGML_METAL_PROFILE"); prof = v ? atoi(v) : 0; }
++        if (prof > 0) {
++            id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
++            if (ctx->cmd_buf_last) { [ctx->cmd_buf_last waitUntilCompleted]; ctx->cmd_buf_last = nil; }
++            enum { MAXK = 512 };
++            static char   keys[MAXK][96];
++            static double tms[MAXK];
++            static int    cnt[MAXK];
++            int nk = 0;
++            double tot = 0.0, fl = 1e9; int nkern = 0;
++            const int64_t t0 = ggml_time_us();
++            int i = 0;
++            while (i < gf->n_nodes) {
++                struct ggml_tensor * node = gf->nodes[i];
++                if (ggml_op_is_empty(node->op) || ggml_is_empty(node)) { i++; continue; }
++                id<MTLCommandBuffer> cb = [queue commandBuffer];
++                ggml_metal_op_t op = ggml_metal_op_init(ctx->dev, cb, gf, ctx->finfo, i, gf->n_nodes, false, false, 0);
++                int res = ggml_metal_op_n_nodes(op) > 0 ? ggml_metal_op_encode(op, 0) : 1;
++                ggml_metal_op_free(op);
++                if (res <= 0) res = 1;
++                [cb commit];
++                [cb waitUntilCompleted];
++                const double ms = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
++                // label: op + weight type for matmuls + tensor name without the trailing "-<layer>"
++                char name[64]; snprintf(name, sizeof(name), "%s", node->name);
++                char * dash = strrchr(name, '-'); if (dash && dash[1] >= '0' && dash[1] <= '9') *dash = 0;
++                if (!strncmp(name, "node_", 5)) name[0] = 0;
++                char key[96];
++                const char * wt = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[0] ? ggml_type_name(node->src[0]->type) : "";
++                snprintf(key, sizeof(key), "%s%s%s x%d %s", ggml_op_desc(node), *wt ? ":" : "", wt, res, name);
++                int k = 0; for (; k < nk; k++) if (!strcmp(keys[k], key)) break;
++                if (k == nk && nk < MAXK) { snprintf(keys[nk], sizeof(keys[nk]), "%s", key); tms[nk] = 0; cnt[nk] = 0; nk++; }
++                if (k < MAXK) { tms[k] += ms; cnt[k]++; }
++                tot += ms; nkern++; if (ms < fl) fl = ms;
++                i += res;
++            }
++            const double wall = (ggml_time_us() - t0) / 1e3;
++            int ord[MAXK]; for (int k = 0; k < nk; k++) ord[k] = k;
++            for (int a = 0; a < nk; a++) for (int b = a + 1; b < nk; b++) if (tms[ord[b]] > tms[ord[a]]) { int t = ord[a]; ord[a] = ord[b]; ord[b] = t; }
++            fprintf(stderr, "[metal-prof] graph nodes=%d kernels=%d gpu_sum=%.2f ms floor/op=%.4f ms net=%.2f ms wall(sync per op)=%.2f ms\n", gf->n_nodes, nkern, tot, fl, tot - nkern*fl, wall);
++            for (int a = 0; a < nk && a < prof * 40; a++) {
++                const int k = ord[a];
++                const double net = tms[k] - cnt[k]*fl; fprintf(stderr, "[metal-prof]   %7.3f ms net %7.3f ms %5.1f%%  n=%4d  %s\n", tms[k], net, 100.0 * net / (tot - nkern*fl), cnt[k], keys[k]);
++            }
++            return GGML_STATUS_SUCCESS;
++        }
++
+         // the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
+         // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
+         // into and the encoders fuse the same nodes as with a single command buffer

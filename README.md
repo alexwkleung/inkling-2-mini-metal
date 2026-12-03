@@ -1,0 +1,111 @@
+# Inkling-2-Mini on a 16 GB M2 Air (Metal)
+
+A reproducible recipe for running Thinking Machines' **Inkling-2-Mini** (looped MoE, 26.2B total / 3.4B
+active, middle 12 of 24 blocks run 3x) fast on a base Apple M2 with 16 GB unified memory, through llama.cpp:
+
+- **engine**: upstream llama.cpp pinned at [`BASE`](BASE) + 16 patches ([`patches/`](patches/)): fused Metal ops
+  for Inkling's graph, a faster IQ mat-vec split, base-M2 flash-attention tuning rows, and mid-prompt
+  checkpoints for agent harnesses
+- **weights**: unsloth's UD-Q2_K_XL with three tensor re-types (`a6c16`), published at
+  [`alexwkleung/Inkling-2-Mini-Metal-GGUF`](https://huggingface.co/alexwkleung/Inkling-2-Mini-Metal-GGUF)
+- **method**: how every change was measured and gated ([`FINDINGS.md`](FINDINGS.md))
+
+Status: personal project, tuned to one machine (MacBook Air M2, 16 GB, fanless, macOS 26). The fused ops have
+CPU reference implementations and pass `test-backend-ops`, but only Metal on a base M2 has been benchmarked.
+
+## Results
+
+Decode went from **13.15 to ~20.3 t/s** (+54%) at short context. Kernels per token fell from 7,489 to 2,050.
+Mean KL against the ggml-org Q8_0 reference is **0.0698**, against 0.0695 for unsloth's file as shipped, so
+the speed-up costs no measurable quality.
+
+### What to expect: numbers by regime
+
+These come from different conditions. Keep them separate.
+
+| regime | decode | prefill | how measured |
+|---|---|---|---|
+| clean bench, short context, cool machine | **~20.3 t/s** | **~165 t/s** (pp512, ub 256) | `llama-bench`, post-reboot, interleaved |
+| ~23k context, after a 150 s cooldown | ~14 t/s | ~108 t/s (cold 23k prompt) | llama-server |
+| ~30k context, after a 150 s cooldown | ~13.5 t/s | ~92 t/s (cold 30k prompt) | llama-server, q8_0 KV |
+| ~30k context, straight after the long prefill | ~10–11 t/s | — | same run, before the cooldown |
+| **long agent sessions, sustained** | **~8–9 t/s** | **~50–70 t/s** | observed in real multi-hour use, not benchmarked |
+
+Long sessions run well below the bench numbers for three reasons:
+
+- **Heat.** The machine is fanless. A matmul held under load loses ~25% within about 2 minutes and then stays
+  there, and an agent session never cools down between turns.
+- **Depth.** Attention at long context reads the 8 growing-KV layers' cache every token (~15 ms/token at
+  23k). Flash attention is already near the bandwidth roofline, so this cost is real, not a kernel bug.
+- **Memory pressure.** At 32k the model uses ~11–12 GiB wired out of 16 GB, and anything else running
+  competes with it.
+
+Use the bench numbers to compare builds, and the last row to plan sessions.
+
+## Quick start
+
+```sh
+./build.sh                 # llama.cpp at BASE + patches -> ./llama.cpp/build/bin (Metal, static)
+./make-gguf.sh             # download a6c16 (8.4 GiB) and verify its sha256
+                           # (or: ./make-gguf.sh build  -> rebuild it from unsloth's file; byte-identical,
+                           #  same sha256 -- verified 2026-12-02, ~8 min, ~26 GiB peak disk)
+./serve.sh                 # 32k ctx, q8_0 KV, checkpoints on; OpenAI API on 127.0.0.1:8080
+EFFORT=low ./serve.sh      # fewer reasoning tokens per turn (template default is 0.9 = high)
+```
+
+Needs: Xcode command-line tools, cmake, Python 3 with numpy (for `make-gguf.sh build` only), and the `hf` CLI.
+On a 16 GB Mac, close browsers before serving at 32k. At 64k it sits at the 14 GiB GPU wired limit and needs
+`sudo sysctl iogpu.wired_limit_mb=14336`.
+
+## Layout
+
+| path | what |
+|---|---|
+| `BASE` | upstream llama.cpp commit the patches apply to |
+| `patches/` | `git am` series; see the table below |
+| `build.sh` | fetch BASE (shallow), apply the series, build |
+| `make-gguf.sh` | `fetch` the published GGUF, or `build` it: `tools/retype-nvfp4.py`, then `llama-quantize` with `quant/a6c16.tensors` |
+| `serve.sh` | llama-server with the settings used in practice |
+| `tools/retype-nvfp4.py` | NVFP4 → IQ4_NL in place (same 4.5 bpw and byte offsets; Metal's NVFP4 matmul is 33% slower) |
+| `tools/recipe.py` | writes an anchored per-tensor `--tensor-type-file` that pins every tensor and applies overrides |
+| `tools/ink-bytes.py` | bytes read per token and ideal ms/token from per-type op rates; prices a quant before you build it |
+| `bench/bench-ab.sh` | ABBAABBA decode A/B with cooldowns |
+| `bench/kl.sh` | KL vs reference logits |
+| `bench/splitcheck.py` | batch-split sensitivity check (see Known issues in FINDINGS.md) |
+
+### Patch series
+
+The first number is the position in the series; the second (in file names from 0005 on) is the historical
+number used in FINDINGS.md and in commit messages.
+
+| # | historical | what | effect |
+|---|---|---|---|
+| 0001 | 0008 | graph dedupe (memoized depth-mix stack, `clip` as l2_norm, shared mask cast) | 7,489 → 6,150 kernels; +7.4% decode |
+| 0002 | 0009 | `GGML_METAL_PROFILE=1|2` per-op GPU profiler | off unless set |
+| 0003 | 0010 | base-M2 FA vec tuning rows, dk 128 | −9% to −16% FA time (f16) |
+| 0004 | 0011 | `INK_PERF=1` perf cases at Inkling's shapes (test-backend-ops) | tests only |
+| 0005 | 0012 | `GGML_OP_INK_LOOP_CTRL`, plus `INK_QUANT_LOOP_CTRL` in llama-quantize | +10–14% (with a6c16) |
+| 0006 | 0013 | `GGML_OP_INK_DEPTH_MIX` | +3.8% |
+| 0007 | 0014 | `GGML_OP_INK_REL_MASK` + `GGML_OP_INK_SHORT_CONV` | +14%; prefill at 23k 72 → 108 t/s |
+| 0008 | 0015 | lane-balanced IQ mat-vec split (nb32 % 32 != 0) + IQ2_S grid in threadgroup memory | +4.8% |
+| 0009 | 0016 | FA vec eval cases at Inkling's decode shape | tests only |
+| 0010 | 0017 | `LLAMA_CKPT_ALL_MSGS=1`: server checkpoints at tool/assistant message starts | −11.6% prompt tokens on a replayed agent session |
+| 0011 | 0017a | op-count fix after rebasing onto BASE | — |
+| 0012 | 0018 | `GGML_OP_INK_SITU` + `GGML_OP_INK_CLIP` | +3.3% |
+| 0013 | 0019 | conv-state store fused into INK_SHORT_CONV | +2.2%, exact |
+| 0014 | 0020 | INK_LOOP_CTRL v2 kernels; fused only at ≤ 4 tokens | +0.8% decode, +7.4% prefill |
+| 0015 | 0021 | per-expert NVFP4 matmul scales folded into INK_SITU | +2.2% |
+| 0016 | 0022 | `GGML_OP_INK_SIGMUL` attention gate + uncopied views | +0.9%, exact |
+
+Percentages are decode at short context, each measured against the build before it. Only the whole series is
+known to compile: the enum count is fixed in 0011, so the commits from 0005 to 0010 do not build on their own.
+
+## Credits and licences
+
+- Model: Thinking Machines, Inkling-2-Mini (Apache-2.0).
+- Quantization: unsloth (`Inkling-2-Mini-GGUF`, Mainline_Support UD-Q2_K_XL); imatrix: ggml-org.
+- Engine: [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT; its licence is in `patches/LICENSE-llama.cpp`).
+  The patches are modifications of llama.cpp.
+- This repository (scripts, docs, and the changes in `patches/`) is MIT, see [`LICENSE`](LICENSE). The patches
+  are modifications of llama.cpp, so llama.cpp's own notice in `patches/LICENSE-llama.cpp` applies to them too.
+  The model weights are not in this repo; they keep Apache-2.0 on the HF repo.

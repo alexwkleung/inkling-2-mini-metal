@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alex Leung <alexleung25@outlook.com>
+Date: Wed, 2 Dec 2026 17:30:32 -0700
+Subject: [PATCH 03/16] metal-fa-vec-tuning-rows-base-M2-dk-128-f16-q8_0
+
+---
+ ggml/src/ggml-metal/ggml-metal-tuning.cpp | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-tuning.cpp b/ggml/src/ggml-metal/ggml-metal-tuning.cpp
+index 0fe50277..07c68d00 100644
+--- a/ggml/src/ggml-metal/ggml-metal-tuning.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-tuning.cpp
+@@ -77,6 +77,17 @@ fa_vec_cfg_t fa_vec_baseline_cfg(int dk, int dv) {
+ // ref: https://github.com/ggml-org/llama.cpp/pull/27824
+ //      https://github.com/ggml-org/llama.cpp/discussions/27668
+ constexpr fa_vec_entry_t fa_vec_tuned_table[] = {
++    // LOCAL: base M2 (10-core GPU) dk=128 f16/q8_0, `ggml-metal-tuning fa-vec --dtype f16,q8_0 --dk 128`
++    // (seed 1234, reps 7, cooldown on), 2026-11-21. First match wins, so these precede the pooled family-8 rows.
++    // q8_0 decode defaults (-1,0)/(-1,1) = Q1,NE4 matched upstream and are not repeated.
++    { { 8, GGML_TYPE_F16, 128, 128, 2, 0 }, { 1, 4 } },
++    { { 8, GGML_TYPE_F16, 128, 128, 3, 0 }, { 1, 2 } },
++    { { 8, GGML_TYPE_F16, 128, 128, 3, 1 }, { 2, 4 } },
++    { { 8, GGML_TYPE_F16, 128, 128, 3, 2 }, { 1, 4 } },
++    { { 8, GGML_TYPE_F16, 128, 128, 3, 3 }, { 2, 4 } },
++    { { 8, GGML_TYPE_Q8_0, 128, 128, 2, 1 }, { 2, 4 } },
++    { { 8, GGML_TYPE_Q8_0, 128, 128, 2, 3 }, { 4, 4 } },
++    { { 8, GGML_TYPE_Q8_0, 128, 128, 3, 3 }, { 4, 4 } },
+     // Apple7 - M1, M1_ULTRA
+     { { 7, GGML_TYPE_F16, 64, 64, -1, 0 }, { 1, 4 } },
+     { { 7, GGML_TYPE_F16, 64, 64, -1, 1 }, { 1, 4 } },

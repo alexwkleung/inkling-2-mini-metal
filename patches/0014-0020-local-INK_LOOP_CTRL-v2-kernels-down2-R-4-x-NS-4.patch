@@ -1,0 +1,272 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alex Leung <alexleung25@outlook.com>
+Date: Wed, 2 Dec 2026 17:31:10 -0700
+Subject: [PATCH 14/16] 
+ 0020-local-INK_LOOP_CTRL-v2-kernels-down2-R-4-x-NS-4-coal: local:
+ INK_LOOP_CTRL v2 kernels (down2 R=4 x NS=4, coalesced
+
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |   8 ++
+ ggml/src/ggml-metal/ggml-metal-device.h   |   1 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  47 +++++++-
+ ggml/src/ggml-metal/kernels/ssm.metal     | 132 ++++++++++++++++++++++
+ src/models/inkling2.cpp                   |   5 +-
+ 5 files changed, 190 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index eb62c6cc..8aaa4719 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -600,6 +600,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ink_ctrl(ggml_me
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_by_name(ggml_metal_library_t lib, const char * name) {
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv(
+         ggml_metal_library_t lib, const ggml_tensor * op, int32_t nc, bool use_silu) {
+     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 91177c89..5a506922 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -130,6 +130,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mas
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv          (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t nc, bool use_silu);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ink_ctrl          (ggml_metal_library_t lib, const struct ggml_tensor * op, bool apply);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_by_name           (ggml_metal_library_t lib, const char * name);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched  (ggml_metal_library_t lib, const struct ggml_tensor * op, int ssm_conv_bs, int32_t nc, bool use_silu);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan          (ggml_metal_library_t lib, const struct ggml_tensor * op, bool tail);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan_ssd_mma  (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index de23e216..e366cd41 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2057,7 +2057,31 @@ int ggml_metal_op_ink_loop_ctrl(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_buffer_id bid_g   = bid_dst;
+     bid_g.offs += (size_t) args.n_embd*args.n_tokens*sizeof(float);
+ 
+-    {
++    // v2 kernels by default (op level 18.4 -> 14.1 us/call at decode, f16): down2 R=4 rows x NS=4 simdgroups, apply2.
++    // INK_CTRL_DOWN=R,NS picks another down2 instantiation (R | rank), INK_CTRL_DOWN=0 / INK_CTRL_APPLY=1 = the v1 kernels.
++    static int dR = -1, dNS = 4, av = 2;
++    if (dR < 0) {
++        dR = 4;
++        if (const char * s = getenv("INK_CTRL_DOWN")) { if (sscanf(s, "%d,%d", &dR, &dNS) != 2) { dR = 0; } }
++        if (const char * s = getenv("INK_CTRL_APPLY")) { av = atoi(s); }
++    }
++    const char * wt_down  = ggml_type_name(op->src[2]->type);
++    const char * wt_apply = ggml_type_name(op->src[3]->type);
++
++    if (dR > 0 && args.rank % dR == 0) {
++        char name[128];
++        snprintf(name, sizeof(name), "kernel_ink_ctrl_down2_%d_%d_%s", dR, dNS, wt_down);
++        auto pipeline = ggml_metal_library_get_pipeline_by_name(lib, name);
++
++        ggml_metal_encoder_set_pipeline(enc, pipeline);
++        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cur),        1);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(msg),        2);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), 3);
++        ggml_metal_encoder_set_buffer  (enc, bid_g,                                4);
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, args.rank/dR, args.n_tokens, 1, 32*dNS, 1, 1);
++    } else {
+         auto pipeline = ggml_metal_library_get_pipeline_ink_ctrl(lib, op, false);
+         const int nsg = 4;
+ 
+@@ -2073,7 +2097,26 @@ int ggml_metal_op_ink_loop_ctrl(ggml_metal_op_t ctx, int idx) {
+ 
+     ggml_metal_op_concurrency_reset(ctx);
+ 
+-    {
++    if (av == 2) {
++        char name[128];
++        snprintf(name, sizeof(name), "kernel_ink_ctrl_apply2_%s", wt_apply);
++        auto pipeline = ggml_metal_library_get_pipeline_by_name(lib, name);
++        const int nth = 256;            // 8 simdgroups x 2 channels x 8 pairs = 128 channels per threadgroup
++        const int cpt = (nth/32)*2*8;
++
++        ggml_metal_encoder_set_pipeline(enc, pipeline);
++        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cur),        1);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(msg),        2);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), 3);
++        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), 4);
++        ggml_metal_encoder_set_buffer  (enc, bid_g,                                5);
++        ggml_metal_encoder_set_buffer  (enc, bid_dst,                              6);
++
++        ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD(args.rank*sizeof(float), 16), 0);
++
++        ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_embd + cpt - 1)/cpt, args.n_tokens, 1, nth, 1, 1);
++    } else {
+         auto pipeline = ggml_metal_library_get_pipeline_ink_ctrl(lib, op, true);
+         const int nth = 256;
+ 
+diff --git a/ggml/src/ggml-metal/kernels/ssm.metal b/ggml/src/ggml-metal/kernels/ssm.metal
+index ba7ff367..fb7bb350 100644
+--- a/ggml/src/ggml-metal/kernels/ssm.metal
++++ b/ggml/src/ggml-metal/kernels/ssm.metal
+@@ -572,6 +572,138 @@ typedef decltype(kernel_ink_ctrl_apply<float4>) kernel_ink_ctrl_apply_t;
+ template [[host_name("kernel_ink_ctrl_apply_f32")]] kernel kernel_ink_ctrl_apply_t kernel_ink_ctrl_apply<float4>;
+ template [[host_name("kernel_ink_ctrl_apply_f16")]] kernel kernel_ink_ctrl_apply_t kernel_ink_ctrl_apply<half4>;
+ 
++// v2 (LOCAL, inkling): down -- a threadgroup of NS simdgroups owns R rows; cur/msg are loaded once per R rows,
++// the K range is interleaved across the NS simdgroups (coalesced), partials reduced in threadgroup memory.
++template <typename T4, short R, short NS>
++kernel void kernel_ink_ctrl_down2(
++        constant ggml_metal_kargs_ink_ctrl & args,
++        device const char  * cur,
++        device const char  * msg,
++        device const char  * wd,
++        device       float * g,
++        ushort sgitg[[simdgroup_index_in_threadgroup]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        uint3  tgpig[[threadgroup_position_in_grid]]) {
++    threadgroup float sh[NS*(2 + 2*R)];
++
++    const int r0 = tgpig.x*R;
++    const int t  = tgpig.y;
++    const int n4 = args.n_embd/4;
++
++    device const float4 * c4 = (device const float4 *) (cur + t*args.nb_cur1);
++    device const float4 * m4 = (device const float4 *) (msg + t*args.nb_msg1);
++    device const T4     * w4 = (device const T4     *) wd + (int64_t) r0*2*n4;
++
++    float sc = 0.0f, sm = 0.0f;
++    float ac[R], am[R];
++    for (short k = 0; k < R; ++k) { ac[k] = 0.0f; am[k] = 0.0f; }
++
++    for (int i = sgitg*N_SIMDWIDTH + tiisg; i < n4; i += NS*N_SIMDWIDTH) {
++        const float4 c = c4[i];
++        const float4 m = m4[i];
++        sc += dot(c, c);
++        sm += dot(m, m);
++        for (short k = 0; k < R; ++k) {
++            ac[k] += dot(float4(w4[k*2*n4 + i]),      c);
++            am[k] += dot(float4(w4[k*2*n4 + n4 + i]), m);
++        }
++    }
++
++    sc = simd_sum(sc);
++    sm = simd_sum(sm);
++    for (short k = 0; k < R; ++k) { ac[k] = simd_sum(ac[k]); am[k] = simd_sum(am[k]); }
++
++    if (tiisg == 0) {
++        threadgroup float * p = sh + sgitg*(2 + 2*R);
++        p[0] = sc; p[1] = sm;
++        for (short k = 0; k < R; ++k) { p[2 + 2*k] = ac[k]; p[3 + 2*k] = am[k]; }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (sgitg == 0 && tiisg < R) {
++        float SC = 0.0f, SM = 0.0f, A = 0.0f, M = 0.0f;
++        for (short s = 0; s < NS; ++s) {
++            threadgroup const float * p = sh + s*(2 + 2*R);
++            SC += p[0]; SM += p[1]; A += p[2 + 2*tiisg]; M += p[3 + 2*tiisg];
++        }
++        g[t*args.rank + r0 + tiisg] = A*rsqrt(SC/args.n_embd + args.eps) + M*rsqrt(SM/args.n_embd + args.eps);
++    }
++}
++
++typedef decltype(kernel_ink_ctrl_down2<float4, 1, 1>) kernel_ink_ctrl_down2_t;
++
++#define INK_CTRL_DOWN2(R, NS) \
++template [[host_name("kernel_ink_ctrl_down2_" #R "_" #NS "_f32")]] kernel kernel_ink_ctrl_down2_t kernel_ink_ctrl_down2<float4, R, NS>; \
++template [[host_name("kernel_ink_ctrl_down2_" #R "_" #NS "_f16")]] kernel kernel_ink_ctrl_down2_t kernel_ink_ctrl_down2<half4,  R, NS>;
++INK_CTRL_DOWN2(1, 1) INK_CTRL_DOWN2(1, 2) INK_CTRL_DOWN2(1, 4)
++INK_CTRL_DOWN2(2, 1) INK_CTRL_DOWN2(2, 2) INK_CTRL_DOWN2(2, 4)
++INK_CTRL_DOWN2(4, 1) INK_CTRL_DOWN2(4, 2) INK_CTRL_DOWN2(4, 4) INK_CTRL_DOWN2(4, 8)
++
++// v2 apply: 16 lanes per channel (a simdgroup does 2 adjacent channels per step, 256 contiguous bytes of each
++// matrix in f16), reduced with xor shuffles. A threadgroup of 8 simdgroups covers 8*2*CPS channels.
++template <typename T4>
++kernel void kernel_ink_ctrl_apply2(
++        constant ggml_metal_kargs_ink_ctrl & args,
++        device const char  * cur,
++        device const char  * msg,
++        device const char  * wg,
++        device const char  * wf,
++        device const float * g,
++        device       float * dst,
++        threadgroup  float * shg [[threadgroup(0)]],
++        uint   tpitg[[thread_index_in_threadgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        uint3  ntg  [[threads_per_threadgroup]]) {
++    const int CPS = 8; // channel pairs per simdgroup
++    const int t   = tgpig.y;
++    for (int r = tpitg; r < args.rank; r += ntg.x) {
++        shg[r] = g[t*args.rank + r];
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    const int r4   = args.rank/4;
++    const int nsg  = ntg.x/N_SIMDWIDTH;
++    const int half_ = tiisg/16;
++    const int l    = tiisg%16;
++    threadgroup const float4 * g4 = (threadgroup const float4 *) shg;
++
++    device const float * cv = (device const float *) (cur + t*args.nb_cur1);
++    device const float * mv = (device const float *) (msg + t*args.nb_msg1);
++
++    const int e0 = (tgpig.x*nsg + sgitg)*2*CPS;
++    for (int p = 0; p < CPS; ++p) {
++        const int e = e0 + 2*p + half_;
++        if (e0 + 2*p >= args.n_embd) {
++            break;
++        }
++        float a = 0.0f, f = 0.0f;
++        if (e < args.n_embd) {
++            device const T4 * a4 = (device const T4 *) wg + (int64_t) e*r4;
++            device const T4 * f4 = (device const T4 *) wf + (int64_t) e*r4;
++            for (int i = l; i < r4; i += 16) {
++                a += dot(float4(a4[i]), g4[i]);
++                f += dot(float4(f4[i]), g4[i]);
++            }
++        }
++        for (ushort o = 8; o > 0; o >>= 1) {
++            a += simd_shuffle_xor(a, o);
++            f += simd_shuffle_xor(f, o);
++        }
++        if (l == 0 && e < args.n_embd) {
++            const float c = cv[e];
++            const float m = mv[e];
++            dst[t*args.n_embd + e] = c - precise::tanh(f)*c + precise::tanh(a)*m;
++        }
++    }
++}
++
++typedef decltype(kernel_ink_ctrl_apply2<float4>) kernel_ink_ctrl_apply2_t;
++
++template [[host_name("kernel_ink_ctrl_apply2_f32")]] kernel kernel_ink_ctrl_apply2_t kernel_ink_ctrl_apply2<float4>;
++template [[host_name("kernel_ink_ctrl_apply2_f16")]] kernel kernel_ink_ctrl_apply2_t kernel_ink_ctrl_apply2<half4>;
++
+ // LOCAL (inkling): GGML_OP_INK_DEPTH_MIX, see ggml_ink_depth_mix in ggml.h. Two dispatches (see the encoder).
+ 
+ // sum of x over the threadgroup (256 threads = 8 simdgroups); every thread gets the total
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 0dd6e717..d06114c8 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -315,9 +315,12 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl) {
+     // LOCAL (inkling-fuse): GGML_OP_INK_LOOP_CTRL does this in 2 kernels instead of ~11 (and reads the message
+     // view strided, so its cont goes too). INK_NOFUSE_CTRL=1 restores the original graph.
++    // Fused only when the ubatch has <= INK_CTRL_FUSE_MAXT tokens (default 4): the op is a mat-vec per token, and
++    // above that the unfused matmuls win (pp2 fused +5%, pp4-32 tie, pp64 unfused +1%, pp512 unfused +2.8%).
+     static const bool fuse_ctrl = !getenv("INK_NOFUSE_CTRL");
++    static const int64_t fuse_maxt = getenv("INK_CTRL_FUSE_MAXT") ? atoll(getenv("INK_CTRL_FUSE_MAXT")) : 4;
+     const auto f32_or_f16 = [](const ggml_tensor * w) { return w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16; };
+-    if (fuse_ctrl && f32_or_f16(loop.ctrl_down[ctrl]) && f32_or_f16(loop.ctrl_gain[ctrl]) &&
++    if (fuse_ctrl && cur->ne[1] <= fuse_maxt && f32_or_f16(loop.ctrl_down[ctrl]) && f32_or_f16(loop.ctrl_gain[ctrl]) &&
+             loop.ctrl_gain[ctrl]->type == loop.ctrl_forget[ctrl]->type) {
+         ggml_tensor * msg = message->op == GGML_OP_CONT ? message->src[0] : message;
+         if (cur->nb[0] == sizeof(float) && msg->nb[0] == sizeof(float) && cur->nb[1] % 16 == 0 && msg->nb[1] % 16 == 0) {

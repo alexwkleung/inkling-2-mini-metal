@@ -1,0 +1,373 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alex Leung <alexleung25@outlook.com>
+Date: Wed, 2 Dec 2026 17:31:09 -0700
+Subject: [PATCH 08/16] 
+ 0015-local-lane-balanced-split-for-IQ-mat-vec-at-nb32-32-: local:
+ lane-balanced split for IQ mat-vec at nb32 % 32 != 0,
+
+---
+ ggml/src/ggml-metal/ggml-metal-context.m  |  6 +++
+ ggml/src/ggml-metal/ggml-metal-device.cpp | 39 +++++++++++------
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  2 +-
+ ggml/src/ggml-metal/kernels/mul_mv.metal  | 53 ++++++++++++-----------
+ tests/test-backend-ops.cpp                | 25 ++++++++++-
+ 5 files changed, 84 insertions(+), 41 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index 25ad6aef..af28f267 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -533,6 +533,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+                 char key[96];
+                 const char * wt = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[0] ? ggml_type_name(node->src[0]->type) : "";
+                 snprintf(key, sizeof(key), "%s%s%s x%d %s", ggml_op_desc(node), *wt ? ":" : "", wt, res, name);
++                if (node->op == GGML_OP_FLASH_ATTN_EXT) {
++                    const struct ggml_tensor * K = node->src[1]; const struct ggml_tensor * Q = node->src[0]; const struct ggml_tensor * Mk = node->src[3];
++                    snprintf(key, sizeof(key), "FLASH_ATTN_EXT K:%s kv=%lld hkv=%lld q=%lldx%lld mask=%lldx%lldx%lld nb1=%zu", ggml_type_name(K->type),
++                        (long long) K->ne[1], (long long) K->ne[2], (long long) Q->ne[1], (long long) Q->ne[2],
++                        Mk ? (long long) Mk->ne[0] : 0LL, Mk ? (long long) Mk->ne[1] : 0LL, Mk ? (long long) Mk->ne[2] : 0LL, K->nb[1]);
++                }
+                 int k = 0; for (; k < nk; k++) if (!strcmp(keys[k], key)) break;
+                 if (k == nk && nk < MAXK) { snprintf(keys[nk], sizeof(keys[nk]), "%s", key); tms[nk] = 0; cnt[nk] = 0; nk++; }
+                 if (k < MAXK) { tms[k] += ms; cnt[k]++; }
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index e520c48e..eb62c6cc 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -862,6 +862,15 @@ static constexpr int64_t GGML_METAL_MIN_THREADGROUPS = 128;
+ // few-row MMA mat-mul: 8x8 simdgroup matrices for the src1 rows of ggml_metal_mul_mat_use_mma
+ static constexpr int     GGML_METAL_MMA_TILE          = 8;
+ static constexpr int     GGML_METAL_MMA_NT_MAX        = 4;
++// LOCAL (inkling): split a simdgroup's lanes across rows when nb32 is not a multiple of 32. Lanes per row = the lowest set
++// bit of nb32 (kernel side), so every lane gets the same number of 32-weight chunks: K=2304 -> 72 = 8 lanes x 9, K=1152
++// -> 36 = 4 lanes x 9. The stock rule only split for nb32 < 32; at nb32 = 72 a 32-lane stride left lanes 8-31 idle a third
++// of the time. Needs lanes per row >= 4 so that 32/lanes <= the *_SPLIT row count (8).
++static bool ggml_metal_mv_split_ok(int nb32) {
++    if (nb32 < 32) return (32 % nb32) == 0;
++    return (nb32 % 32) != 0 && (nb32 & -nb32) >= 4;
++}
++
+ static constexpr int     GGML_METAL_MMA_SMEM_MAX      = 16384;
+ 
+ // simdgroups per threadgroup for at most FEW_ROWS, at most MANY_ROWS, and more src0 rows
+@@ -1165,7 +1174,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+                 smem = 256*8+128;
+ 
+                 const int nb32 = ne00/32;
+-                if (nb32 < 32 && (32 % nb32) == 0) {
++                if (ggml_metal_mv_split_ok(nb32)) {
+                     nr0 = N_R0_IQ2_XXS_SPLIT;
+                     split = true;
+                 }
+@@ -1177,7 +1186,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+                 smem = 512*8+128;
+ 
+                 const int nb32 = ne00/32;
+-                if (nb32 < 32 && (32 % nb32) == 0) {
++                if (ggml_metal_mv_split_ok(nb32)) {
+                     nr0 = N_R0_IQ2_XS_SPLIT;
+                     split = true;
+                 }
+@@ -1190,7 +1199,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+ 
+                 // split the rows across threads when there are fewer than 32 chunks per row
+                 const int nb32 = ne00/32;
+-                if (nb32 < 32 && (32 % nb32) == 0) {
++                if (ggml_metal_mv_split_ok(nb32)) {
+                     nr0 = N_R0_IQ3_XXS_SPLIT;
+                     split = true;
+                 }
+@@ -1202,7 +1211,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+                 smem = 512*4;
+ 
+                 const int nb32 = ne00/32;
+-                if (nb32 < 32 && (32 % nb32) == 0) {
++                if (ggml_metal_mv_split_ok(nb32)) {
+                     nr0 = N_R0_IQ3_S_SPLIT;
+                     split = true;
+                 }
+@@ -1211,9 +1220,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+             {
+                 nsg = N_SG_IQ2_S;
+                 nr0 = N_R0_IQ2_S;
++                smem = 1024*8; // LOCAL (inkling): grid in threadgroup memory
+ 
+                 const int nb32 = ne00/32;
+-                if (nb32 < 32 && (32 % nb32) == 0) {
++                if (ggml_metal_mv_split_ok(nb32)) {
+                     nr0 = N_R0_IQ2_S_SPLIT;
+                     split = true;
+                 }
+@@ -1224,7 +1234,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+                 nr0 = N_R0_IQ1_S;
+ 
+                 const int nb32 = ne00/32;
+-                if (nb32 < 32 && (32 % nb32) == 0) {
++                if (ggml_metal_mv_split_ok(nb32)) {
+                     nr0 = N_R0_IQ1_S_SPLIT;
+                     split = true;
+                 }
+@@ -1235,7 +1245,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+                 nr0 = N_R0_IQ1_M;
+ 
+                 const int nb32 = ne00/32;
+-                if (nb32 < 32 && (32 % nb32) == 0) {
++                if (ggml_metal_mv_split_ok(nb32)) {
+                     nr0 = N_R0_IQ1_M_SPLIT;
+                     split = true;
+                 }
+@@ -1477,7 +1487,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+                 smem = 256*8+128;
+ 
+                 const int nb32 = ne00/32;
+-                if (nb32 < 32 && (32 % nb32) == 0) {
++                if (ggml_metal_mv_split_ok(nb32)) {
+                     nr0 = N_R0_IQ2_XXS_SPLIT;
+                     split = true;
+                 }
+@@ -1489,7 +1499,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+                 smem = 512*8+128;
+ 
+                 const int nb32 = ne00/32;
+-                if (nb32 < 32 && (32 % nb32) == 0) {
++                if (ggml_metal_mv_split_ok(nb32)) {
+                     nr0 = N_R0_IQ2_XS_SPLIT;
+                     split = true;
+                 }
+@@ -1502,7 +1512,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+ 
+                 // split the rows across threads when there are fewer than 32 chunks per row
+                 const int nb32 = ne00/32;
+-                if (nb32 < 32 && (32 % nb32) == 0) {
++                if (ggml_metal_mv_split_ok(nb32)) {
+                     nr0 = N_R0_IQ3_XXS_SPLIT;
+                     split = true;
+                 }
+@@ -1514,7 +1524,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+                 smem = 512*4;
+ 
+                 const int nb32 = ne00/32;
+-                if (nb32 < 32 && (32 % nb32) == 0) {
++                if (ggml_metal_mv_split_ok(nb32)) {
+                     nr0 = N_R0_IQ3_S_SPLIT;
+                     split = true;
+                 }
+@@ -1523,9 +1533,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+             {
+                 nsg = N_SG_IQ2_S;
+                 nr0 = N_R0_IQ2_S;
++                smem = 1024*8; // LOCAL (inkling): grid in threadgroup memory
+ 
+                 const int nb32 = ne00/32;
+-                if (nb32 < 32 && (32 % nb32) == 0) {
++                if (ggml_metal_mv_split_ok(nb32)) {
+                     nr0 = N_R0_IQ2_S_SPLIT;
+                     split = true;
+                 }
+@@ -1536,7 +1547,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+                 nr0 = N_R0_IQ1_S;
+ 
+                 const int nb32 = ne00/32;
+-                if (nb32 < 32 && (32 % nb32) == 0) {
++                if (ggml_metal_mv_split_ok(nb32)) {
+                     nr0 = N_R0_IQ1_S_SPLIT;
+                     split = true;
+                 }
+@@ -1547,7 +1558,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+                 nr0 = N_R0_IQ1_M;
+ 
+                 const int nb32 = ne00/32;
+-                if (nb32 < 32 && (32 % nb32) == 0) {
++                if (ggml_metal_mv_split_ok(nb32)) {
+                     nr0 = N_R0_IQ1_M_SPLIT;
+                     split = true;
+                 }
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index a5481d15..c7640189 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -85,7 +85,7 @@
+ #define N_R0_IQ2_XS_SPLIT 8
+ 
+ #define N_R0_IQ2_S 4
+-#define N_SG_IQ2_S 2
++#define N_SG_IQ2_S 4
+ #define N_R0_IQ2_S_SPLIT 8
+ 
+ #define N_R0_IQ3_XXS 4
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index 1d6123f4..9be31932 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -1902,7 +1902,7 @@ void kernel_mul_mv_iq2_xxs_f32_impl(
+ 
+     const int nb32 = nb * (QK_K / 32);
+ 
+-    const short ntx  = FC_mul_mv_split ? nb32 : 32;
++    const short ntx  = FC_mul_mv_split ? min(32, nb32 & -nb32) : 32; // LOCAL (inkling): lanes per row = lowest set bit of nb32
+     const short nrep = 32 / ntx;
+ 
+     const short ix   = tiisg % ntx;
+@@ -2034,7 +2034,7 @@ void kernel_mul_mv_iq2_xs_f32_impl(
+ 
+     const int nb32 = nb * (QK_K / 32);
+ 
+-    const short ntx  = FC_mul_mv_split ? nb32 : 32;
++    const short ntx  = FC_mul_mv_split ? min(32, nb32 & -nb32) : 32; // LOCAL (inkling): lanes per row = lowest set bit of nb32
+     const short nrep = 32 / ntx;
+ 
+     const short ix   = tiisg % ntx;
+@@ -2178,7 +2178,7 @@ void kernel_mul_mv_iq3_xxs_f32_impl(
+ 
+     const int nb32 = nb * (QK_K / 32);
+ 
+-    const short ntx  = FC_mul_mv_split ? nb32 : 32;
++    const short ntx  = FC_mul_mv_split ? min(32, nb32 & -nb32) : 32; // LOCAL (inkling): lanes per row = lowest set bit of nb32
+     const short nrep = 32 / ntx;
+ 
+     const short ix   = tiisg % ntx;
+@@ -2314,7 +2314,7 @@ void kernel_mul_mv_iq3_s_f32_impl(
+ 
+     const int nb32 = nb * (QK_K / 32);
+ 
+-    const short ntx  = FC_mul_mv_split ? nb32 : 32;
++    const short ntx  = FC_mul_mv_split ? min(32, nb32 & -nb32) : 32; // LOCAL (inkling): lanes per row = lowest set bit of nb32
+     const short nrep = 32 / ntx;
+ 
+     const short ix   = tiisg % ntx;
+@@ -2450,7 +2450,7 @@ void kernel_mul_mv_iq2_s_f32_impl(
+ 
+     const int nb32 = nb * (QK_K / 32);
+ 
+-    const short ntx  = FC_mul_mv_split ? nb32 : 32;
++    const short ntx  = FC_mul_mv_split ? min(32, nb32 & -nb32) : 32; // LOCAL (inkling): lanes per row = lowest set bit of nb32
+     const short nrep = 32 / ntx;
+ 
+     const short ix   = tiisg % ntx;
+@@ -2465,22 +2465,21 @@ void kernel_mul_mv_iq2_s_f32_impl(
+     device const block_iq2_s * x = (device const block_iq2_s *) (src0 + offset0);
+     device const float       * y = (device const float       *) (src1 + offset1);
+ 
+-    float yl[32];
++    float4 yl4[8]; // LOCAL (inkling): vectorized inner loop
+     float sumf[nr0]={0.f};
+ 
+-    //threadgroup uint64_t * svalues = (threadgroup uint64_t *) shmem;
+-    //{
+-    //    int nval = 32;
+-    //    int pos  = (32*sgitg + tiisg)*nval;
+-    //    for (int i = 0; i < nval; ++i) svalues[pos + i] = iq2s_grid[pos + i];
+-    //    threadgroup_barrier(mem_flags::mem_threadgroup);
+-    //}
++    // LOCAL (inkling): the 1024-entry grid in threadgroup memory -- constant-space reads with divergent indices serialize
++    threadgroup uint64_t * svalues = (threadgroup uint64_t *) shmem;
++    {
++        for (int i = 32*sgitg + tiisg; i < 1024; i += 32*NSG) svalues[i] = iq2s_grid[i];
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
+ 
+     device const float * y4 = y + 32 * ix;
+ 
+     for (int ib32 = ix; ib32 < nb32; ib32 += ntx) {
+-        for (short i = 0; i < 32; ++i) {
+-            yl[i] = y4[i];
++        for (short i = 0; i < 8; ++i) {
++            yl4[i] = ((device const float4 *) y4)[i];
+         }
+ 
+         const int ibl = ib32 / (QK_K / 32);
+@@ -2500,14 +2499,18 @@ void kernel_mul_mv_iq2_s_f32_impl(
+ 
+             float2 sum = {0};
+             for (short l = 0; l < 2; ++l) {
+-                //const threadgroup uint8_t * grid1 = (const threadgroup uint8_t *)(svalues + (qs[l+0] | ((qh[0] << (8-2*l)) & 0x300)));
+-                //const threadgroup uint8_t * grid2 = (const threadgroup uint8_t *)(svalues + (qs[l+2] | ((qh[0] << (4-2*l)) & 0x300)));
+-                constant uint8_t * grid1 = (constant uint8_t *)(iq2s_grid + (qs[l+0] | ((qh[0] << (8-2*l)) & 0x300)));
+-                constant uint8_t * grid2 = (constant uint8_t *)(iq2s_grid + (qs[l+2] | ((qh[0] << (4-2*l)) & 0x300)));
+-                for (short j = 0; j < 8; ++j) {
+-                    sum[0] += yl[8*l + j +  0] * grid1[j] * select(1, -1, signs[l+0] & kmask_iq2xs[j]);
+-                    sum[1] += yl[8*l + j + 16] * grid2[j] * select(1, -1, signs[l+2] & kmask_iq2xs[j]);
+-                }
++                const threadgroup uchar4 * grid1 = (const threadgroup uchar4 *)(svalues + (qs[l+0] | ((qh[0] << (8-2*l)) & 0x300)));
++                const threadgroup uchar4 * grid2 = (const threadgroup uchar4 *)(svalues + (qs[l+2] | ((qh[0] << (4-2*l)) & 0x300)));
++                // sign bit j of the byte -> bit 31 of lane j: flip the sign of y instead of multiplying by +-1
++                const uint4 s1 = uint4(signs[l+0]);
++                const uint4 s2 = uint4(signs[l+2]);
++                const uint4 sh0 = uint4(31, 30, 29, 28);
++                const uint4 sh1 = uint4(27, 26, 25, 24);
++                const uint4 m = uint4(0x80000000u);
++                sum[0] += dot(as_type<float4>(as_type<uint4>(yl4[2*l + 0]) ^ ((s1 << sh0) & m)), float4(grid1[0]))
++                        + dot(as_type<float4>(as_type<uint4>(yl4[2*l + 1]) ^ ((s1 << sh1) & m)), float4(grid1[1]));
++                sum[1] += dot(as_type<float4>(as_type<uint4>(yl4[2*l + 4]) ^ ((s2 << sh0) & m)), float4(grid2[0]))
++                        + dot(as_type<float4>(as_type<uint4>(yl4[2*l + 5]) ^ ((s2 << sh1) & m)), float4(grid2[1]));
+             }
+             sumf[row] += d1 * sum[0] + d2 * sum[1];
+ 
+@@ -2587,7 +2590,7 @@ void kernel_mul_mv_iq1_s_f32_impl(
+ 
+     const int nb32 = nb * (QK_K / 32);
+ 
+-    const short ntx  = FC_mul_mv_split ? nb32 : 32;
++    const short ntx  = FC_mul_mv_split ? min(32, nb32 & -nb32) : 32; // LOCAL (inkling): lanes per row = lowest set bit of nb32
+     const short nrep = 32 / ntx;
+ 
+     const short ix   = tiisg % ntx;
+@@ -2710,7 +2713,7 @@ void kernel_mul_mv_iq1_m_f32_impl(
+ 
+     const int nb32 = nb * (QK_K / 32);
+ 
+-    const short ntx  = FC_mul_mv_split ? nb32 : 32;
++    const short ntx  = FC_mul_mv_split ? min(32, nb32 & -nb32) : 32; // LOCAL (inkling): lanes per row = lowest set bit of nb32
+     const short nrep = 32 / ntx;
+ 
+     const short ix   = tiisg % ntx;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 7697b516..db027c02 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -9502,7 +9502,7 @@ struct test_flash_attn_ext : public test_case {
+                                 for (int64_t k = 0; k < t->ne[0]; ++k) {
+                                     const int64_t i = ((b*t->ne[2] + h)*t->ne[1] + q)*t->ne[0] + k;
+                                     const float bias = 0.125f*((k + 3*q + 5*h + 7*b) % 17 - 8);
+-                                    data[i] = ggml_fp32_to_fp16(k < (h + 1)*kv/mask_heads ? bias : -INFINITY);
++                                    data[i] = ggml_fp32_to_fp16(k < (h + 1)*kv/mask_heads || getenv("INK_PERF") ? bias : -INFINITY); // LOCAL: INK_PERF = no masked keys, like INK_REL_MASK at decode
+                                 }
+                             }
+                         }
+@@ -14249,6 +14249,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // LOCAL (inkling): mat-vec split for nb32 not a multiple of 32 (K = 2304 -> 72 chunks, 1152 -> 36, 2400 -> 75 = no split)
++    for (ggml_type t : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M}) {
++        for (int64_t k : {2304, 1152, 1280, 768}) {
++            if (k % ggml_blck_size(t) != 0) continue;
++            for (int64_t n : {1, 3}) {
++                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 72, n, k, {1, 1}, {1, 1}));
++                test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 16, 4, false, 40, n, k));
++            }
++        }
++    }
+     // LOCAL (inkling)
+     for (ggml_type wt : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+         for (int64_t nt : {1, 3, 33}) {
+@@ -14314,6 +14324,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+         for (int64_t nq : {1, 3, 4}) {
+             test_cases.emplace_back(new test_ink_depth_mix(2304, 8, nq, bs, false));
+         }
++        // decode attention: 8 KV heads x GQA 3, dk = dv = 128, f16 KV; per-head mask (INK_REL_MASK output) vs shared
++        for (int64_t kv : {1280, 23296}) {
++            test_cases.emplace_back(new test_ink_rel_mask(GGML_TYPE_F16, GGML_TYPE_F16, kv, bs, 24, 1, 1024));
++        }
++        // permute {0,2,1,3} = the KV cache's real layout (a token's 8 heads side by side, nb1 = 2048 B)
++        for (int64_t kv : {1280, 23296}) {
++            for (std::array<int32_t, 4> pm : {std::array<int32_t, 4>{0, 1, 2, 3}, std::array<int32_t, 4>{0, 2, 1, 3}}) {
++                for (ggml_type kt : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
++                    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, bs, true, false, 0.0f, 0.0f, GGML_PREC_F32,
++                        kt, kt, pm, true, false, 0, 0, 24));
++                }
++            }
++        }
+         return test_cases;
+     }
+ 

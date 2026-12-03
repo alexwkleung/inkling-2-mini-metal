@@ -1,0 +1,322 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alex Leung <alexleung25@outlook.com>
+Date: Wed, 2 Dec 2026 17:31:10 -0700
+Subject: [PATCH 15/16] 
+ 0021-local-ggml_ink_situ_scaled-per-expert-gate_up-and-at: local:
+ ggml_ink_situ_scaled -- per-expert gate_up (and, at <=
+
+---
+ ggml/include/ggml.h                    | 13 ++++++++
+ ggml/src/ggml-cpu/ops.cpp              | 12 +++++--
+ ggml/src/ggml-metal/ggml-metal-impl.h  |  2 ++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp |  5 +++
+ ggml/src/ggml-metal/kernels/ssm.metal  | 16 +++++++--
+ ggml/src/ggml.c                        | 23 +++++++++++++
+ src/llama-graph.cpp                    | 29 +++++++++++++----
+ src/llama-graph.h                      |  3 +-
+ tests/test-backend-ops.cpp             | 45 ++++++++++++++++++++++++++
+ 9 files changed, 135 insertions(+), 13 deletions(-)
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 214d8c9e..483a9b9a 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2361,6 +2361,19 @@ extern "C" {
+     // LOCAL (inkling): Inkling-2's SiTU activation in one op. gate, up: F32, same shape, contiguous rows (any row
+     // strides, e.g. the two halves of a merged gate_up). Output is contiguous, same shape:
+     //   out = beta*tanh(gate/beta)*sigmoid(gate) * (lb > 0 ? lb*tanh(up/lb) : up)
++    // LOCAL (inkling): ggml_ink_situ with the experts' per-expert scales folded in:
++    //   dst[:, j, t] = s_out[e] * situ(s_in[e]*gate[:, j, t], s_in[e]*up[:, j, t]),  e = ids[j, t]
++    // (s_in = the gate_up matmul's scale, s_out = the down matmul's, which is linear in its input)
++    GGML_API struct ggml_tensor * ggml_ink_situ_scaled(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * gate,
++            struct ggml_tensor  * up,
++            float                 beta,
++            float                 lb,
++            struct ggml_tensor  * ids,
++            struct ggml_tensor  * s_in,
++            struct ggml_tensor  * s_out); // may be NULL
++
+     GGML_API struct ggml_tensor * ggml_ink_situ(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * gate,
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 8b4e7d39..96e5c8d7 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -10150,11 +10150,17 @@ void ggml_compute_forward_ink_situ(
+         const float * gr = (const float *) ((const char *) g->data + i1*g->nb[1] + i2*g->nb[2] + i3*g->nb[3]);
+         const float * ur = (const float *) ((const char *) u->data + i1*u->nb[1] + i2*u->nb[2] + i3*u->nb[3]);
+         float       * dr = (float *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
++        float si = 1.0f, so = 1.0f;
++        if (dst->src[2]) {
++            const int32_t e = *(const int32_t *) ((const char *) dst->src[2]->data + i1*dst->src[2]->nb[0] + i2*dst->src[2]->nb[1]);
++            si = ((const float *) dst->src[3]->data)[e];
++            so = dst->src[4] ? ((const float *) dst->src[4]->data)[e] : 1.0f;
++        }
+         for (int64_t i = 0; i < n; ++i) {
+-            const float x = gr[i];
++            const float x = si*gr[i];
+             const float a = beta*tanhf(x*(1.0f/beta)) * (1.0f/(1.0f + expf(-x)));
+-            const float b = lb > 0.0f ? lb*tanhf(ur[i]*(1.0f/lb)) : ur[i];
+-            dr[i] = a*b;
++            const float b = lb > 0.0f ? lb*tanhf(si*ur[i]*(1.0f/lb)) : si*ur[i];
++            dr[i] = so*(a*b);
+         }
+     }
+ }
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 586355b3..b00550f7 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1016,6 +1016,8 @@ typedef struct {
+     float    lb;
+     float    inv_beta; // host-computed, = the unfused ggml_scale(1.0f/beta) arg (GPU fast-math division differs)
+     float    inv_lb;
++    int32_t  has_scale; // ids/s_in bound (ggml_ink_situ_scaled); 2 = s_out too
++    uint64_t nb_ids1;
+ } ggml_metal_kargs_ink_situ;
+ 
+ // LOCAL (inkling): GGML_OP_INK_CLIP
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index e366cd41..a9b7c1f4 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -1897,6 +1897,8 @@ int ggml_metal_op_ink_situ(ggml_metal_op_t ctx, int idx) {
+         /*.lb    =*/ ggml_get_op_params_f32(op, 1),
+         /*.inv_beta =*/ 1.0f/ggml_get_op_params_f32(op, 0),
+         /*.inv_lb   =*/ ggml_get_op_params_f32(op, 1) > 0.0f ? 1.0f/ggml_get_op_params_f32(op, 1) : 0.0f,
++        /*.has_scale=*/ op->src[2] ? (op->src[4] ? 2 : 1) : 0,
++        /*.nb_ids1  =*/ op->src[2] ? op->src[2]->nb[1] : 0,
+     };
+ 
+     ggml_metal_encoder_set_pipeline(enc, ink_pipeline(lib, "kernel_ink_situ"));
+@@ -1904,6 +1906,9 @@ int ggml_metal_op_ink_situ(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(g),  1);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(u),  2);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 3);
++    for (int i = 2; i <= 4; ++i) {
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[i] ? op->src[i] : op), 2 + i);
++    }
+ 
+     const int nth = 256;
+     ggml_metal_encoder_dispatch_threadgroups(enc, (args.ne0 + nth - 1)/nth, op->ne[1], op->ne[2]*op->ne[3], nth, 1, 1);
+diff --git a/ggml/src/ggml-metal/kernels/ssm.metal b/ggml/src/ggml-metal/kernels/ssm.metal
+index fb7bb350..bcdcc0f6 100644
+--- a/ggml/src/ggml-metal/kernels/ssm.metal
++++ b/ggml/src/ggml-metal/kernels/ssm.metal
+@@ -869,6 +869,9 @@ kernel void kernel_ink_situ(
+         device const char  * g,
+         device const char  * u,
+         device       float * dst,
++        device const char  * ids,
++        device const float * s_in,
++        device const float * s_out,
+         uint  tpitg[[thread_index_in_threadgroup]],
+         uint3 tgpig[[threadgroup_position_in_grid]],
+         uint3 ntg  [[threads_per_threadgroup]]) {
+@@ -880,8 +883,15 @@ kernel void kernel_ink_situ(
+     const int i2 = tgpig.z % args.ne2;
+     const int i3 = tgpig.z / args.ne2;
+ 
+-    const float x  = ((device const float *) (g + i1*args.nb_g1 + i2*args.nb_g2 + i3*args.nb_g3))[i0];
+-    const float up = ((device const float *) (u + i1*args.nb_u1 + i2*args.nb_u2 + i3*args.nb_u3))[i0];
++    float si = 1.0f, so = 1.0f;
++    if (args.has_scale) {
++        const int32_t e = ((device const int32_t *) (ids + i2*args.nb_ids1))[i1];
++        si = s_in[e];
++        so = args.has_scale == 2 ? s_out[e] : 1.0f;
++    }
++
++    const float x  = si*((device const float *) (g + i1*args.nb_g1 + i2*args.nb_g2 + i3*args.nb_g3))[i0];
++    const float up = si*((device const float *) (u + i1*args.nb_u1 + i2*args.nb_u2 + i3*args.nb_u3))[i0];
+ 
+     const float a0 = args.inv_beta * x + 0.0f;
+     const float a1 = precise::tanh(a0);
+@@ -896,7 +906,7 @@ kernel void kernel_ink_situ(
+         b = args.lb * b1 + 0.0f;
+     }
+ 
+-    dst[((int64_t) (i3*args.ne2 + i2)*args.ne1 + i1)*args.ne0 + i0] = act * b;
++    dst[((int64_t) (i3*args.ne2 + i2)*args.ne1 + i1)*args.ne0 + i0] = so * (act * b);
+ }
+ 
+ // LOCAL (inkling): GGML_OP_INK_CLIP, see ggml_ink_clip in ggml.h. One simdgroup per row; the sum follows
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 0e98e9a2..a71edab5 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5707,6 +5707,29 @@ struct ggml_tensor * ggml_ink_situ(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_ink_situ_scaled(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * gate,
++        struct ggml_tensor  * up,
++        float                 beta,
++        float                 lb,
++        struct ggml_tensor  * ids,
++        struct ggml_tensor  * s_in,
++        struct ggml_tensor  * s_out) {
++    struct ggml_tensor * result = ggml_ink_situ(ctx, gate, up, beta, lb);
++
++    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t));
++    GGML_ASSERT(ids->ne[0] == gate->ne[1] && ids->ne[1] == gate->ne[2] && gate->ne[3] == 1);
++    GGML_ASSERT(s_in->type == GGML_TYPE_F32 && ggml_is_contiguous(s_in));
++    GGML_ASSERT(!s_out || (s_out->type == GGML_TYPE_F32 && ggml_is_contiguous(s_out) && ggml_nelements(s_in) == ggml_nelements(s_out)));
++
++    result->src[2] = ids;
++    result->src[3] = s_in;
++    result->src[4] = s_out; // optional
++
++    return result;
++}
++
+ // ggml_ink_clip (LOCAL, inkling)
+ 
+ struct ggml_tensor * ggml_ink_clip(
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index e417a657..4ccbc8ee 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1892,8 +1892,9 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+           ggml_tensor * cur, // ggml_tensor * b
+           ggml_tensor * ids,
+           ggml_tensor * slots,
+-                 bool   cached) const {
+-    ggml_tensor * w_s = model.get_w_scale(w);
++                 bool   cached,
++                 bool   apply_scale) const {
++    ggml_tensor * w_s = apply_scale ? model.get_w_scale(w) : nullptr;
+     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
+     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+     // the experts in the MoE cache are selected by their slots
+@@ -2525,12 +2526,27 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+ 
+     // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
+     // ids are the selected experts, for the biases and scales
++    // LOCAL (inkling-fuse): fold the gate_up and down per-expert scales into INK_SITU (ggml_ink_situ_scaled), which
++    // looks them up by expert id: removes REPEAT + GET_ROWS + MUL after each of the two expert matmuls. down is linear
++    // in its input, so its scale moves in front of it -- only at <= 4 tokens: the scales are ~1e-4 and the prefill
++    // mul_mm converts its input to f16, where s*h goes subnormal (ub 256 KL 0.0045 vs 0.0026 at ub 1); the decode
++    // mul_mv reads f32. INK_NOFUSE_SCALE=1 (or INK_NOFUSE_SITU=1) restores the graph.
++    static const bool fuse_situ  = !getenv("INK_NOFUSE_SITU");
++    static const bool fuse_scale = !getenv("INK_NOFUSE_SCALE");
++    ggml_tensor * situ_s_in  = gate_up_exps ? model.get_w_scale(gate_up_exps) : nullptr;
++    ggml_tensor * situ_s_out = model.get_w_scale(down_exps);
++    const bool fold_scales = fuse_situ && fuse_scale && type_op == LLM_FFN_SITU && gate_up_exps && !gate_up_exps_b &&
++        situ_s_in && situ_s_out && loras->empty() && !llm_arch_mmid_down_bf16(arch) &&
++        situ_s_in->type == GGML_TYPE_F32 && situ_s_out->type == GGML_TYPE_F32 &&
++        ggml_nelements(situ_s_in) == ggml_nelements(situ_s_out);
++    const bool fold_s_out = fold_scales && n_tokens <= 4;
++
+     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
+         ggml_tensor * up = nullptr;
+ 
+         if (gate_up_exps) {
+             // merged gate_up path: one mul_mat_id, then split into gate and up views
+-            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached); // [n_ff*2, n_expert_used, n_tokens]
++            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached, !fold_scales); // [n_ff*2, n_expert_used, n_tokens]
+             cb(gate_up, "ffn_moe_gate_up", il);
+ 
+             if (gate_up_exps_b) {
+@@ -2608,8 +2624,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+ 
+                     // LOCAL (inkling-fuse): GGML_OP_INK_SITU = the 9-op chain below in one kernel (KL 0.003 vs it =
+                     // last-bit noise through 48 passes). INK_NOFUSE_SITU=1 restores it.
+-                    static const bool fuse_situ = !getenv("INK_NOFUSE_SITU");
+-                    if (fuse_situ) {
++                    if (fold_scales) {
++                        cur = ggml_ink_situ_scaled(ctx0, cur, up, beta, lb, ids, situ_s_in, fold_s_out ? situ_s_out : nullptr);
++                    } else if (fuse_situ) {
+                         cur = ggml_ink_situ(ctx0, cur, up, beta, lb);
+                     } else {
+                     ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
+@@ -2671,7 +2688,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             cur = amax_src1.res;
+         }
+ 
+-        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
++        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, !fold_s_out); // [n_embd, n_expert_used, n_tokens]
+         cb(experts, "ffn_moe_down", il);
+ 
+         if (amax_src1.scale_s) {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index e6408ea3..6cfac53b 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1195,7 +1195,8 @@ struct llm_graph_context {
+               ggml_tensor * cur, // ggml_tensor * b
+               ggml_tensor * ids,
+               ggml_tensor * slots  = nullptr,
+-                     bool   cached = true) const;
++                     bool   cached = true,
++                     bool   apply_scale = true) const; // LOCAL (inkling): false = skip the per-expert scale
+ 
+     // rescale `cur` (the src1 of a matmul) by a power of two, computed from its maximum absolute
+     // keep both individual values and Q8 activation block sums within F16 range
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 928e5848..1404cb3a 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -5034,6 +5034,47 @@ struct test_ink_situ : public test_case {
+     }
+ };
+ 
++// LOCAL (inkling): ggml_ink_situ_scaled -- ids = the top n_used of an argsort (a strided view, as in the model)
++struct test_ink_situ_scaled : public test_case {
++    const int64_t n, n_used, n_tokens, n_expert;
++
++    std::string vars() override { return VARS_TO_STR4(n, n_used, n_tokens, n_expert); }
++    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "INK_SITU_SCALED"; }
++
++    test_ink_situ_scaled(int64_t n = 1152, int64_t n_used = 8, int64_t n_tokens = 1, int64_t n_expert = 128)
++        : n(n), n_used(n_used), n_tokens(n_tokens), n_expert(n_expert) {}
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (!strcmp(t->name, "s_in") || !strcmp(t->name, "s_out")) {
++                init_tensor_uniform(t, 0.25f, 4.0f);
++            } else if (t->type == GGML_TYPE_I32) {
++                // each column a random permutation of the experts
++                std::vector<int32_t> v(ggml_nelements(t));
++                std::mt19937 rng(42);
++                for (int64_t c = 0; c < t->ne[1]; ++c) {
++                    for (int64_t e = 0; e < t->ne[0]; ++e) { v[c*t->ne[0] + e] = (int32_t) e; }
++                    std::shuffle(v.begin() + c*t->ne[0], v.begin() + (c + 1)*t->ne[0], rng);
++                }
++                ggml_backend_tensor_set(t, v.data(), 0, v.size()*sizeof(int32_t));
++            } else {
++                init_tensor_uniform(t, -12.0f, 12.0f);
++            }
++        }
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * gu = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*n, n_used, n_tokens);
++        ggml_tensor * g  = ggml_view_3d(ctx, gu, n, n_used, n_tokens, gu->nb[1], gu->nb[2], 0);
++        ggml_tensor * u  = ggml_view_3d(ctx, gu, n, n_used, n_tokens, gu->nb[1], gu->nb[2], n*gu->nb[0]);
++        ggml_tensor * perm = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_tokens);
++        ggml_tensor * ids  = ggml_view_2d(ctx, perm, n_used, n_tokens, perm->nb[1], 0);
++        ggml_tensor * si = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_expert); ggml_set_name(si, "s_in");
++        ggml_tensor * so = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_expert); ggml_set_name(so, "s_out");
++        return ggml_ink_situ_scaled(ctx, g, u, 4.0f, 8.0f, ids, si, n_tokens == 2 ? nullptr : so);
++    }
++};
++
+ // LOCAL (inkling): GGML_OP_INK_CLIP. scale_mode 0 = none, 1 = [ne0, ne1], 2 = [ne0, 1]; strided = x is a view
+ struct test_ink_clip : public test_case {
+     const int64_t ne0, ne1, ne2;
+@@ -14389,6 +14430,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_ink_situ(1152, 8, nt, 8.0f));
+     }
+     test_cases.emplace_back(new test_ink_situ(100, 3, 2, 0.0f));
++    for (int nt : {1, 3, 33}) {
++        test_cases.emplace_back(new test_ink_situ_scaled(1152, 8, nt, 128));
++    }
++    test_cases.emplace_back(new test_ink_situ_scaled(100, 3, 2, 16));
+     for (int sm : {0, 1, 2}) {
+         for (int64_t nt : {1, 5}) {
+             test_cases.emplace_back(new test_ink_clip(128, 24, nt, sm, false, 4.0f));

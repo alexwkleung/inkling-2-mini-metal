@@ -1,0 +1,663 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alex Leung <alexleung25@outlook.com>
+Date: Wed, 2 Dec 2026 17:31:09 -0700
+Subject: [PATCH 12/16] 
+ 0018-local-GGML_OP_INK_SITU-GGML_OP_INK_CLIP-CPU-ref-Meta: local:
+ GGML_OP_INK_SITU + GGML_OP_INK_CLIP (CPU ref + Metal),
+
+---
+ ggml/include/ggml.h                       | 21 ++++++
+ ggml/src/ggml-cpu/ggml-cpu.c              | 10 +++
+ ggml/src/ggml-cpu/ops.cpp                 | 62 +++++++++++++++++
+ ggml/src/ggml-cpu/ops.h                   |  2 +
+ ggml/src/ggml-metal/ggml-metal-common.cpp |  2 +
+ ggml/src/ggml-metal/ggml-metal-device.m   |  5 ++
+ ggml/src/ggml-metal/ggml-metal-impl.h     | 31 +++++++++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 81 +++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-ops.h      |  2 +
+ ggml/src/ggml-metal/kernels/ssm.metal     | 77 +++++++++++++++++++++
+ ggml/src/ggml.c                           | 57 +++++++++++++++-
+ src/llama-graph.cpp                       |  7 ++
+ src/models/inkling2.cpp                   |  6 ++
+ tests/test-backend-ops.cpp                | 63 +++++++++++++++++-
+ 14 files changed, 423 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 39159097..55203c79 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -438,6 +438,8 @@ extern "C" {
+         GGML_OP_INK_DEPTH_MIX, // LOCAL (inkling): fused depth attention, see ggml_ink_depth_mix
+         GGML_OP_INK_REL_MASK,  // LOCAL (inkling): per-head attention mask with relative bias, see ggml_ink_rel_mask
+         GGML_OP_INK_SHORT_CONV, // LOCAL (inkling): short conv + dynamic taps + residual + scale, see ggml_ink_short_conv
++        GGML_OP_INK_SITU,       // LOCAL (inkling): SiTU MoE activation, see ggml_ink_situ
++        GGML_OP_INK_CLIP,       // LOCAL (inkling): per-row L2 clip with optional scale, see ggml_ink_clip
+ 
+         GGML_OP_COUNT,
+     };
+@@ -2356,6 +2358,25 @@ extern "C" {
+     // dynamic (optional) [K*H, n_tokens] = per-head input-dependent taps, cur [C, n_tokens]:
+     //   out[c, i] = scale*(cur[c, i] + sum_k x[t+k, c, s]*weight[k, c] + sum_l x[K-1-l+t, c, s]*dynamic[l + K*h(c), i])
+     // with i = s*n_seq_tokens + t and h(c) = c/(C/H).
++    // LOCAL (inkling): Inkling-2's SiTU activation in one op. gate, up: F32, same shape, contiguous rows (any row
++    // strides, e.g. the two halves of a merged gate_up). Output is contiguous, same shape:
++    //   out = beta*tanh(gate/beta)*sigmoid(gate) * (lb > 0 ? lb*tanh(up/lb) : up)
++    GGML_API struct ggml_tensor * ggml_ink_situ(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * gate,
++            struct ggml_tensor  * up,
++            float                 beta,
++            float                 lb);
++
++    // LOCAL (inkling): Inkling-2's clip() in one op: per row, xs = x*scale (scale optional, F32 contiguous
++    // [ne0, 1 or ne1], broadcast over dims 2-3), out = t * xs / max(|xs|_2, t). Equal to
++    // ggml_scale(ggml_l2_norm(ggml_mul(x, scale), t), t). Output contiguous.
++    GGML_API struct ggml_tensor * ggml_ink_clip(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * x,
++            struct ggml_tensor  * scale,
++            float                 t);
++
+     GGML_API struct ggml_tensor * ggml_ink_short_conv(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * x,
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 8e6a76a6..1553131d 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2099,6 +2099,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_ink_short_conv(params, tensor);
+             } break;
++        case GGML_OP_INK_SITU:
++            {
++                ggml_compute_forward_ink_situ(params, tensor);
++            } break;
++        case GGML_OP_INK_CLIP:
++            {
++                ggml_compute_forward_ink_clip(params, tensor);
++            } break;
+         case GGML_OP_SSM_SCAN:
+             {
+                 ggml_compute_forward_ssm_scan(params, tensor);
+@@ -2494,6 +2502,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_INK_DEPTH_MIX:
+         case GGML_OP_INK_REL_MASK:
+         case GGML_OP_INK_SHORT_CONV:
++        case GGML_OP_INK_SITU:
++        case GGML_OP_INK_CLIP:
+             {
+                 n_tasks = n_threads;
+             } break;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 19acb4bd..95667684 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -10129,6 +10129,68 @@ static void ggml_compute_forward_ssm_conv_f32(
+     }
+ }
+ 
++// ggml_compute_forward_ink_situ (LOCAL, inkling): reference; threads split the rows
++
++void ggml_compute_forward_ink_situ(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * g = dst->src[0];
++    const ggml_tensor * u = dst->src[1];
++
++    const float beta = ggml_get_op_params_f32(dst, 0);
++    const float lb   = ggml_get_op_params_f32(dst, 1);
++
++    const int64_t n  = dst->ne[0];
++    const int64_t nr = ggml_nrows(dst);
++
++    for (int64_t r = params->ith; r < nr; r += params->nth) {
++        const int64_t i1 = r % dst->ne[1];
++        const int64_t i2 = (r / dst->ne[1]) % dst->ne[2];
++        const int64_t i3 = r / (dst->ne[1]*dst->ne[2]);
++        const float * gr = (const float *) ((const char *) g->data + i1*g->nb[1] + i2*g->nb[2] + i3*g->nb[3]);
++        const float * ur = (const float *) ((const char *) u->data + i1*u->nb[1] + i2*u->nb[2] + i3*u->nb[3]);
++        float       * dr = (float *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
++        for (int64_t i = 0; i < n; ++i) {
++            const float x = gr[i];
++            const float a = beta*tanhf(x*(1.0f/beta)) * (1.0f/(1.0f + expf(-x)));
++            const float b = lb > 0.0f ? lb*tanhf(ur[i]*(1.0f/lb)) : ur[i];
++            dr[i] = a*b;
++        }
++    }
++}
++
++// ggml_compute_forward_ink_clip (LOCAL, inkling): reference; threads split the rows
++
++void ggml_compute_forward_ink_clip(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * x = dst->src[0];
++    const ggml_tensor * s = dst->src[1];
++
++    const float   t  = ggml_get_op_params_f32(dst, 0);
++    const int64_t n  = dst->ne[0];
++    const int64_t nr = ggml_nrows(dst);
++
++    std::vector<float> xs(n);
++    for (int64_t r = params->ith; r < nr; r += params->nth) {
++        const int64_t i1 = r % dst->ne[1];
++        const int64_t i2 = (r / dst->ne[1]) % dst->ne[2];
++        const int64_t i3 = r / (dst->ne[1]*dst->ne[2]);
++        const float * xr = (const float *) ((const char *) x->data + i1*x->nb[1] + i2*x->nb[2] + i3*x->nb[3]);
++        const float * sr = s ? (const float *) s->data + (s->ne[1] == 1 ? 0 : i1)*n : nullptr;
++        float       * dr = (float *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
++        double sum = 0.0;
++        for (int64_t i = 0; i < n; ++i) {
++            xs[i] = sr ? xr[i]*sr[i] : xr[i];
++            sum += (double) xs[i]*xs[i];
++        }
++        const float sc = 1.0f/std::max((float) sqrt(sum), t);
++        for (int64_t i = 0; i < n; ++i) {
++            dr[i] = t*(xs[i]*sc);
++        }
++    }
++}
++
+ // ggml_compute_forward_ink_short_conv (LOCAL, inkling): reference; threads split the channels
+ 
+ void ggml_compute_forward_ink_short_conv(
+diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+index 028a36a1..1f7d663d 100644
+--- a/ggml/src/ggml-cpu/ops.h
++++ b/ggml/src/ggml-cpu/ops.h
+@@ -96,6 +96,8 @@ void ggml_compute_forward_ink_loop_ctrl(const struct ggml_compute_params * param
+ void ggml_compute_forward_ink_depth_mix(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_ink_rel_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_ink_short_conv(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_ink_situ(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_ink_clip(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_ssm_scan(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_win_part(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_win_unpart(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index 98719522..0c9e5c58 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -461,6 +461,8 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
+             case GGML_OP_INK_DEPTH_MIX:
+             case GGML_OP_INK_REL_MASK:
+             case GGML_OP_INK_SHORT_CONV:
++            case GGML_OP_INK_SITU:
++            case GGML_OP_INK_CLIP:
+             case GGML_OP_CLAMP:
+             case GGML_OP_TRI:
+             case GGML_OP_DIAG:
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index e85442e1..1c563f55 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -1906,6 +1906,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+             return has_simdgroup_reduction;
+         case GGML_OP_INK_SHORT_CONV: // LOCAL (inkling)
+             return true;
++        case GGML_OP_INK_SITU: // LOCAL (inkling)
++            return true;
++        case GGML_OP_INK_CLIP: // LOCAL (inkling): float4 rows
++            return has_simdgroup_reduction && op->src[0]->ne[0] % 4 == 0 &&
++                op->src[0]->nb[1] % 16 == 0 && op->src[0]->nb[2] % 16 == 0 && op->src[0]->nb[3] % 16 == 0;
+         case GGML_OP_INK_REL_MASK: // LOCAL (inkling)
+             return op->src[1]->ne[0] % 4 == 0 && op->src[2]->nb[1] % 16 == 0 && op->src[2]->nb[2] % 16 == 0;
+         case GGML_OP_INK_DEPTH_MIX: // LOCAL (inkling)
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index c7640189..7331848a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1001,6 +1001,37 @@ typedef struct {
+     uint64_t nb_d3;
+ } ggml_metal_kargs_ink_rmask;
+ 
++// LOCAL (inkling): GGML_OP_INK_SITU
++typedef struct {
++    int32_t  ne0;
++    int32_t  ne1;
++    int32_t  ne2;
++    uint64_t nb_g1;
++    uint64_t nb_g2;
++    uint64_t nb_g3;
++    uint64_t nb_u1;
++    uint64_t nb_u2;
++    uint64_t nb_u3;
++    float    beta;
++    float    lb;
++    float    inv_beta; // host-computed, = the unfused ggml_scale(1.0f/beta) arg (GPU fast-math division differs)
++    float    inv_lb;
++} ggml_metal_kargs_ink_situ;
++
++// LOCAL (inkling): GGML_OP_INK_CLIP
++typedef struct {
++    int32_t  ne0;
++    int32_t  ne1;
++    int32_t  ne2;
++    int32_t  nr;
++    uint64_t nb01;
++    uint64_t nb02;
++    uint64_t nb03;
++    int32_t  has_s;
++    int32_t  s_bc1;
++    float    t;
++} ggml_metal_kargs_ink_clip;
++
+ // LOCAL (inkling): GGML_OP_INK_SHORT_CONV
+ typedef struct {
+     int32_t  K;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 17f06cf0..fedf3eb4 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -379,6 +379,14 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+             {
+                 n_fuse = ggml_metal_op_ink_short_conv(ctx, idx);
+             } break;
++        case GGML_OP_INK_SITU:
++            {
++                n_fuse = ggml_metal_op_ink_situ(ctx, idx);
++            } break;
++        case GGML_OP_INK_CLIP:
++            {
++                n_fuse = ggml_metal_op_ink_clip(ctx, idx);
++            } break;
+         case GGML_OP_SSM_SCAN:
+             {
+                 n_fuse = ggml_metal_op_ssm_scan(ctx, idx);
+@@ -1865,6 +1873,79 @@ int ggml_metal_op_ink_rel_mask(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++// LOCAL (inkling): GGML_OP_INK_SITU -- one thread per element, rows of the (strided) gate/up views
++int ggml_metal_op_ink_situ(ggml_metal_op_t ctx, int idx) {
++    ggml_tensor * op = ctx->node(idx);
++
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * g = op->src[0];
++    const ggml_tensor * u = op->src[1];
++
++    ggml_metal_kargs_ink_situ args = {
++        /*.ne0   =*/ (int32_t) op->ne[0],
++        /*.ne1   =*/ (int32_t) op->ne[1],
++        /*.ne2   =*/ (int32_t) op->ne[2],
++        /*.nb_g1 =*/ g->nb[1],
++        /*.nb_g2 =*/ g->nb[2],
++        /*.nb_g3 =*/ g->nb[3],
++        /*.nb_u1 =*/ u->nb[1],
++        /*.nb_u2 =*/ u->nb[2],
++        /*.nb_u3 =*/ u->nb[3],
++        /*.beta  =*/ ggml_get_op_params_f32(op, 0),
++        /*.lb    =*/ ggml_get_op_params_f32(op, 1),
++        /*.inv_beta =*/ 1.0f/ggml_get_op_params_f32(op, 0),
++        /*.inv_lb   =*/ ggml_get_op_params_f32(op, 1) > 0.0f ? 1.0f/ggml_get_op_params_f32(op, 1) : 0.0f,
++    };
++
++    ggml_metal_encoder_set_pipeline(enc, ink_pipeline(lib, "kernel_ink_situ"));
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(g),  1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(u),  2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 3);
++
++    const int nth = 256;
++    ggml_metal_encoder_dispatch_threadgroups(enc, (args.ne0 + nth - 1)/nth, op->ne[1], op->ne[2]*op->ne[3], nth, 1, 1);
++
++    return 1;
++}
++
++// LOCAL (inkling): GGML_OP_INK_CLIP -- one simdgroup per row, 4 rows per threadgroup
++int ggml_metal_op_ink_clip(ggml_metal_op_t ctx, int idx) {
++    ggml_tensor * op = ctx->node(idx);
++
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * x = op->src[0];
++    const ggml_tensor * s = op->src[1];
++
++    ggml_metal_kargs_ink_clip args = {
++        /*.ne0   =*/ (int32_t) op->ne[0],
++        /*.ne1   =*/ (int32_t) op->ne[1],
++        /*.ne2   =*/ (int32_t) op->ne[2],
++        /*.nr    =*/ (int32_t) ggml_nrows(op),
++        /*.nb01  =*/ x->nb[1],
++        /*.nb02  =*/ x->nb[2],
++        /*.nb03  =*/ x->nb[3],
++        /*.has_s =*/ s ? 1 : 0,
++        /*.s_bc1 =*/ (s && s->ne[1] == 1) ? 1 : 0,
++        /*.t     =*/ ggml_get_op_params_f32(op, 0),
++    };
++
++    ggml_metal_encoder_set_pipeline(enc, ink_pipeline(lib, "kernel_ink_clip"));
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),           1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(s ? s : x),   2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),          3);
++
++    const int nsg = 4;
++    ggml_metal_encoder_dispatch_threadgroups(enc, (args.nr + nsg - 1)/nsg, 1, 1, 32*nsg, 1, 1);
++
++    return 1;
++}
++
+ // LOCAL (inkling): GGML_OP_INK_SHORT_CONV -- one thread per (channel, token)
+ int ggml_metal_op_ink_short_conv(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index ea0c2cf0..fa3850c8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -71,6 +71,8 @@ int ggml_metal_op_ink_loop_ctrl     (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_ink_depth_mix     (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_ink_rel_mask      (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_ink_short_conv    (ggml_metal_op_t ctx, int idx);
++int ggml_metal_op_ink_situ          (ggml_metal_op_t ctx, int idx);
++int ggml_metal_op_ink_clip          (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_ssm_scan          (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_rwkv              (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_gated_delta_net   (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/kernels/ssm.metal b/ggml/src/ggml-metal/kernels/ssm.metal
+index b79c6baf..70c4a861 100644
+--- a/ggml/src/ggml-metal/kernels/ssm.metal
++++ b/ggml/src/ggml-metal/kernels/ssm.metal
+@@ -729,6 +729,83 @@ template [[host_name("kernel_ink_rel_mask_f16_f32")]] kernel kernel_ink_rel_mask
+ template [[host_name("kernel_ink_rel_mask_f32_f16")]] kernel kernel_ink_rel_mask_t kernel_ink_rel_mask<float, half>;
+ template [[host_name("kernel_ink_rel_mask_f32_f32")]] kernel kernel_ink_rel_mask_t kernel_ink_rel_mask<float, float>;
+ 
++// LOCAL (inkling): GGML_OP_INK_SITU, see ggml_ink_situ in ggml.h. Same expressions as the unfused
++// scale / tanh / sigmoid / mul kernels (unary.metal), but NOT bit-identical end to end: model KL vs the
++// 9-kernel chain 0.0031 (2 chunks), the same last-bit amplification level as the other fusions.
++kernel void kernel_ink_situ(
++        constant ggml_metal_kargs_ink_situ & args,
++        device const char  * g,
++        device const char  * u,
++        device       float * dst,
++        uint  tpitg[[thread_index_in_threadgroup]],
++        uint3 tgpig[[threadgroup_position_in_grid]],
++        uint3 ntg  [[threads_per_threadgroup]]) {
++    const int i0 = tgpig.x*ntg.x + tpitg;
++    if (i0 >= args.ne0) {
++        return;
++    }
++    const int i1 = tgpig.y;
++    const int i2 = tgpig.z % args.ne2;
++    const int i3 = tgpig.z / args.ne2;
++
++    const float x  = ((device const float *) (g + i1*args.nb_g1 + i2*args.nb_g2 + i3*args.nb_g3))[i0];
++    const float up = ((device const float *) (u + i1*args.nb_u1 + i2*args.nb_u2 + i3*args.nb_u3))[i0];
++
++    const float a0 = args.inv_beta * x + 0.0f;
++    const float a1 = precise::tanh(a0);
++    const float a2 = args.beta * a1 + 0.0f;
++    const float sg = 1 / (1 + exp(-x));
++    const float act = a2 * sg;
++
++    float b = up;
++    if (args.lb > 0.0f) {
++        const float b0 = args.inv_lb * up + 0.0f;
++        const float b1 = precise::tanh(b0);
++        b = args.lb * b1 + 0.0f;
++    }
++
++    dst[((int64_t) (i3*args.ne2 + i2)*args.ne1 + i1)*args.ne0 + i0] = act * b;
++}
++
++// LOCAL (inkling): GGML_OP_INK_CLIP, see ggml_ink_clip in ggml.h. One simdgroup per row; the sum follows
++// kernel_l2_norm_impl<float4> (float4 dot, simd_sum); adds no measurable KL on top of INK_SITU.
++kernel void kernel_ink_clip(
++        constant ggml_metal_kargs_ink_clip & args,
++        device const char   * x,
++        device const float4 * s,
++        device       float4 * dst,
++        ushort  sgitg[[simdgroup_index_in_threadgroup]],
++        ushort  tiisg[[thread_index_in_simdgroup]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 ntg  [[threads_per_threadgroup]]) {
++    const int r = tgpig.x*(ntg.x/32) + sgitg;
++    if (r >= args.nr) {
++        return;
++    }
++    const int i1 = r % args.ne1;
++    const int i2 = (r / args.ne1) % args.ne2;
++    const int i3 = r / (args.ne1*args.ne2);
++    const int n4 = args.ne0/4;
++
++    device const float4 * xr = (device const float4 *) (x + i1*args.nb01 + i2*args.nb02 + i3*args.nb03);
++    device const float4 * sr = s + (args.s_bc1 ? 0 : i1)*n4;
++    device       float4 * dr = dst + (int64_t) r*n4;
++
++    float sumf = 0.0f;
++    for (int i = tiisg; i < n4; i += 32) {
++        const float4 v = args.has_s ? xr[i]*sr[i] : xr[i];
++        sumf += dot(v, v);
++    }
++    sumf = simd_sum(sumf);
++
++    const float sc = 1.0f/max(sqrt(sumf), args.t);
++
++    for (int i = tiisg; i < n4; i += 32) {
++        const float4 v = args.has_s ? xr[i]*sr[i] : xr[i];
++        dr[i] = args.t * (v * sc) + 0.0f;
++    }
++}
++
+ // LOCAL (inkling): GGML_OP_INK_SHORT_CONV, see ggml_ink_short_conv in ggml.h. One thread per (channel, token).
+ kernel void kernel_ink_short_conv(
+         constant ggml_metal_kargs_ink_sconv & args,
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 72fbacc5..2b575511 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1122,9 +1122,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "INK_DEPTH_MIX",
+     "INK_REL_MASK",
+     "INK_SHORT_CONV",
++    "INK_SITU",
++    "INK_CLIP",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
++static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1243,9 +1245,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "ink_depth_mix(x)",
+     "ink_rel_mask(x)",
+     "ink_short_conv(x)",
++    "ink_situ(x)",
++    "ink_clip(x)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
++static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -5679,6 +5683,55 @@ struct ggml_tensor * ggml_ssm_conv(
+     return result;
+ }
+ 
++// ggml_ink_situ (LOCAL, inkling)
++
++struct ggml_tensor * ggml_ink_situ(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * gate,
++        struct ggml_tensor  * up,
++        float                 beta,
++        float                 lb) {
++    GGML_ASSERT(gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_are_same_shape(gate, up));
++    GGML_ASSERT(gate->nb[0] == sizeof(float) && up->nb[0] == sizeof(float));
++
++    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, gate->ne);
++
++    ggml_set_op_params_f32(result, 0, beta);
++    ggml_set_op_params_f32(result, 1, lb);
++
++    result->op     = GGML_OP_INK_SITU;
++    result->src[0] = gate;
++    result->src[1] = up;
++
++    return result;
++}
++
++// ggml_ink_clip (LOCAL, inkling)
++
++struct ggml_tensor * ggml_ink_clip(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * x,
++        struct ggml_tensor  * scale,
++        float                 t) {
++    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float));
++    if (scale) {
++        GGML_ASSERT(scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale));
++        GGML_ASSERT(scale->ne[0] == x->ne[0] && (scale->ne[1] == 1 || scale->ne[1] == x->ne[1]));
++        GGML_ASSERT(ggml_nelements(scale) == scale->ne[0]*scale->ne[1]);
++    }
++
++    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
++
++    ggml_set_op_params_f32(result, 0, t);
++
++    result->op     = GGML_OP_INK_CLIP;
++    result->src[0] = x;
++    result->src[1] = scale;
++
++    return result;
++}
++
+ // ggml_ink_short_conv (LOCAL, inkling)
+ 
+ struct ggml_tensor * ggml_ink_short_conv(
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index fafbf447..e417a657 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2606,12 +2606,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+                     const float beta = hparams.situ_beta;
+                     const float lb   = hparams.situ_linear_beta;
+ 
++                    // LOCAL (inkling-fuse): GGML_OP_INK_SITU = the 9-op chain below in one kernel (KL 0.003 vs it =
++                    // last-bit noise through 48 passes). INK_NOFUSE_SITU=1 restores it.
++                    static const bool fuse_situ = !getenv("INK_NOFUSE_SITU");
++                    if (fuse_situ) {
++                        cur = ggml_ink_situ(ctx0, cur, up, beta, lb);
++                    } else {
+                     ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
+                     act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
+                     if (lb > 0.0f) {
+                         up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/lb)), lb);
+                     }
+                     cur = ggml_mul(ctx0, act, up);
++                    }
+                     cb(cur, "ffn_moe_situ", il);
+                 } break;
+             case LLM_FFN_GELU:
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index a5692de3..b2e38597 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -163,6 +163,12 @@ std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const
+ 
+ // scale each row down to an L2 norm of at most threshold, after the optional per-channel scale
+ ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor * scale, float threshold) {
++    // LOCAL (inkling-fuse): GGML_OP_INK_CLIP = mul + l2_norm + scale (the 2-kernel form below) in one kernel,
++    // no measurable KL vs it. INK_NOFUSE_CLIP1=1 restores the 3-kernel form.
++    static const bool fuse_clip1 = !getenv("INK_NOFUSE_CLIP1") && !getenv("INK_NOFUSE_CLIP");
++    if (fuse_clip1) {
++        return ggml_ink_clip(ctx0, cur, scale, threshold);
++    }
+     if (scale) {
+         cur = ggml_mul(ctx0, cur, scale);
+     }
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index be5c2c36..b18b02c5 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -5010,6 +5010,55 @@ struct test_ink_loop_ctrl : public test_case {
+     }
+ };
+ 
++// LOCAL (inkling): GGML_OP_INK_SITU on the two halves of a merged gate_up [2n, n_used, n_tokens]
++struct test_ink_situ : public test_case {
++    const int64_t n, n_used, n_tokens;
++    const float lb;
++
++    std::string vars() override { return VARS_TO_STR4(n, n_used, n_tokens, lb); }
++
++    test_ink_situ(int64_t n = 1152, int64_t n_used = 8, int64_t n_tokens = 1, float lb = 8.0f)
++        : n(n), n_used(n_used), n_tokens(n_tokens), lb(lb) {}
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            init_tensor_uniform(t, -12.0f, 12.0f);
++        }
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * gu = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*n, n_used, n_tokens);
++        ggml_tensor * g  = ggml_view_3d(ctx, gu, n, n_used, n_tokens, gu->nb[1], gu->nb[2], 0);
++        ggml_tensor * u  = ggml_view_3d(ctx, gu, n, n_used, n_tokens, gu->nb[1], gu->nb[2], n*gu->nb[0]);
++        return ggml_ink_situ(ctx, g, u, 4.0f, lb);
++    }
++};
++
++// LOCAL (inkling): GGML_OP_INK_CLIP. scale_mode 0 = none, 1 = [ne0, ne1], 2 = [ne0, 1]; strided = x is a view
++struct test_ink_clip : public test_case {
++    const int64_t ne0, ne1, ne2;
++    const int scale_mode;
++    const bool strided;
++    const float t;
++
++    std::string vars() override { return VARS_TO_STR6(ne0, ne1, ne2, scale_mode, strided, t); }
++
++    test_ink_clip(int64_t ne0 = 128, int64_t ne1 = 24, int64_t ne2 = 1, int scale_mode = 1, bool strided = false, float t = 4.0f)
++        : ne0(ne0), ne1(ne1), ne2(ne2), scale_mode(scale_mode), strided(strided), t(t) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * x;
++        if (strided) {
++            ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0 + 8, ne1, ne2);
++            x = ggml_view_3d(ctx, b, ne0, ne1, ne2, b->nb[1], b->nb[2], 4*sizeof(float));
++        } else {
++            x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, ne1, ne2);
++        }
++        ggml_tensor * s = scale_mode == 0 ? nullptr : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, scale_mode == 1 ? ne1 : 1);
++        return ggml_ink_clip(ctx, x, s, t);
++    }
++};
++
+ // LOCAL (inkling): GGML_OP_INK_SHORT_CONV. x is a contiguous [K-1+nst, C, ns] buffer, as concat gives it.
+ struct test_ink_short_conv : public test_case {
+     const int64_t K, C, nst, ns, H;
+@@ -14304,6 +14353,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+         test_cases.emplace_back(new test_ink_short_conv(4, 2304, 5, 2, H));
+     }
++    for (int64_t nt : {1, 3, 33}) {
++        test_cases.emplace_back(new test_ink_situ(1152, 8, nt, 8.0f));
++    }
++    test_cases.emplace_back(new test_ink_situ(100, 3, 2, 0.0f));
++    for (int sm : {0, 1, 2}) {
++        for (int64_t nt : {1, 5}) {
++            test_cases.emplace_back(new test_ink_clip(128, 24, nt, sm, false, 4.0f));
++            test_cases.emplace_back(new test_ink_clip(128, 8, nt, sm, true, 4.0f));
++        }
++    }
++    test_cases.emplace_back(new test_ink_clip(64, 24, 3, 1, false, 0.5f));
++    test_cases.emplace_back(new test_ink_clip(256, 24, 33, 1, false, 100.0f));
+ 
+     return test_cases;
+ }
+@@ -14321,7 +14382,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+         const char * tl = getenv("INK_PERF_TYPES");
+         std::vector<ggml_type> types;
+         for (ggml_type t : {GGML_TYPE_Q2_K, GGML_TYPE_Q2_0, GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+-                            GGML_TYPE_IQ3_XXS, GGML_TYPE_Q3_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_MXFP4, GGML_TYPE_Q4_K,
++                            GGML_TYPE_IQ3_XXS, GGML_TYPE_Q3_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, GGML_TYPE_Q4_K,
+                             GGML_TYPE_Q4_0, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32}) {
+             if (!tl || strstr(tl, ggml_type_name(t))) types.push_back(t);
+         }

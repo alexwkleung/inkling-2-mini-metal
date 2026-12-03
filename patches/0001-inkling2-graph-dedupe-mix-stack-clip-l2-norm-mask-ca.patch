@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alex Leung <alexleung25@outlook.com>
+Date: Wed, 2 Dec 2026 17:30:32 -0700
+Subject: [PATCH 01/16] inkling2-graph-dedupe-mix-stack-clip-l2-norm-mask-cast
+
+---
+ src/llama-graph.cpp     |  6 +++-
+ src/llama-graph.h       |  3 ++
+ src/models/inkling2.cpp | 75 +++++++++++++++++++++++++++++++++++------
+ src/models/models.h     |  8 +++++
+ 4 files changed, 80 insertions(+), 12 deletions(-)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 862476a5..ea6437c4 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -4410,7 +4410,11 @@ ggml_tensor * llm_graph_context::build_attn(
+     // a mask per head, in the dense layout of the input mask, which flash attention takes in F16
+     ggml_tensor * kq_mask = attn_mask.raw;
+     if (kq_mask->type != GGML_TYPE_F32) {
+-        kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
++        ggml_tensor *& cached = inp->mask_f32[is_swa ? 1 : 0];
++        if (!cached) {
++            cached = ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
++        }
++        kq_mask = cached;
+     }
+     kq_mask = ggml_add(ctx0, kq_b, kq_mask);
+     if (cparams.flash_attn) {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 116b7132..e6408ea3 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -807,6 +807,9 @@ public:
+     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
+     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
+ 
++    // LOCAL (inkling-fuse): F32 casts of the shared masks, built once per graph [full, swa]
++    ggml_tensor * mask_f32[2] = {nullptr, nullptr};
++
+     const uint32_t extent;
+     const uint32_t extent_swa;
+ 
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 45477a69..483cea6d 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -167,23 +167,65 @@ ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor *
+         cur = ggml_mul(ctx0, cur, scale);
+     }
+ 
++    // LOCAL (inkling-fuse): x * clamp(t/(|x| + 1e-6), 0, 1) == t * x/max(|x|, t) up to the 1e-6 (9 kernels -> 2).
++    // Not bit-exact (x*(1/t)*t when |x| < t); measured KL 0.0026 vs the original = the same as a 1-ulp nudge
++    // on the original (0.0025), i.e. last-bit noise amplified by 48 passes. INK_NOFUSE_CLIP=1 restores the original.
++    static const bool fuse_clip = !getenv("INK_NOFUSE_CLIP");
++    if (fuse_clip) {
++        return ggml_scale(ctx0, ggml_l2_norm(ctx0, cur, threshold), threshold);
++    }
+     ggml_tensor * norm = ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, cur)));
+     norm = ggml_scale_bias(ctx0, norm, 1.0f, 1e-6f);
+-
+     ggml_tensor * factor = ggml_div(ctx0, ggml_fill(ctx0, norm, threshold), norm);
+-
+     return ggml_mul(ctx0, cur, ggml_clamp(ctx0, factor, 0.0f, 1.0f));
+ }
+ 
++ggml_tensor * llama_model_inkling2::graph::rms_unit(ggml_tensor * x) {
++    auto it = memo_rms.find(x);
++    if (it != memo_rms.end()) {
++        return it->second;
++    }
++    return memo_rms[x] = ggml_rms_norm(ctx0, x, 1e-6f);
++}
++
++// rms_norm is row-wise, so norm(concat(blocks..., cur)) == concat(norm(blocks)..., norm(cur)) exactly;
++// the normed stack of each block list (a prefix chain) is built once per graph
++ggml_tensor * llama_model_inkling2::graph::block_stack(const std::vector<ggml_tensor *> & blocks) {
++    if (blocks.empty()) {
++        return nullptr;
++    }
++    auto it = memo_stack.find(blocks);
++    if (it != memo_stack.end()) {
++        return it->second;
++    }
++    ggml_tensor * top = ggml_reshape_3d(ctx0, rms_unit(blocks.back()), n_embd, 1, n_tokens);
++    const std::vector<ggml_tensor *> rest(blocks.begin(), blocks.end() - 1);
++    ggml_tensor * below = block_stack(rest);
++    return memo_stack[blocks] = below ? ggml_concat(ctx0, top, below, 1) : top;
++}
++
+ // attention over the depth: mix the earlier block outputs and cur with learned queries
+ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
+-    ggml_tensor * states = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+-    for (ggml_tensor * block : blocks) {
+-        states = ggml_concat(ctx0, ggml_reshape_3d(ctx0, block, n_embd, 1, n_tokens), states, 1);
++    // LOCAL (inkling-fuse): same states as concat(b_{n-1}, ..., b_0, cur) then rms_norm, with the blocks part memoized
++    static const bool fuse_mix = !getenv("INK_NOFUSE_MIX");
++    ggml_tensor * states;
++    if (fuse_mix) {
++        states = ggml_reshape_3d(ctx0, rms_unit(cur), n_embd, 1, n_tokens);
++        if (ggml_tensor * stack = block_stack(blocks)) {
++            states = ggml_concat(ctx0, stack, states, 1);
++        }
++    } else {
++        states = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
++        for (ggml_tensor * block : blocks) {
++            states = ggml_concat(ctx0, ggml_reshape_3d(ctx0, block, n_embd, 1, n_tokens), states, 1);
++        }
++        states = ggml_rms_norm(ctx0, states, 1e-6f);
+     }
+-    states = ggml_rms_norm(ctx0, states, 1e-6f);
+ 
+-    ggml_tensor * queries = ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
++    // a single token needs no repeat: the query already has the [n_embd, n_query, 1] shape
++    ggml_tensor * queries = n_tokens == 1
++        ? ggml_reshape_3d(ctx0, query, n_embd, query->ne[1], 1)
++        : ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
+ 
+     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
+     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
+@@ -239,7 +281,7 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+ 
+ // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
+ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl) {
+-    ggml_tensor * gate = ggml_concat(ctx0, ggml_rms_norm(ctx0, cur, 1e-6f), ggml_rms_norm(ctx0, message, 1e-6f), 0);
++    ggml_tensor * gate = ggml_concat(ctx0, rms_unit(cur), rms_unit(message), 0);
+     gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
+ 
+     ggml_tensor * gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
+@@ -299,7 +341,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+     if (layer.attn_res_query) {
+         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
+         for (int j = 0; j < 3; ++j) {
+-            inputs[j] = ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]));
++            // LOCAL (inkling-fuse): a SWA layer reads view 0 three times, copy it once
++            inputs[j] = is_swa && j > 0 ? inputs[0]
++                : ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]));
+         }
+     }
+ 
+@@ -355,7 +399,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+ 
+         // project r on the bias table first, then gather by distance: only the gathered bias is n_kv x n_tokens x n_head
+-        ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
++        // LOCAL (inkling-fuse): the loop slots share the physical bias, pad it once per graph
++        ggml_tensor *& padded = memo_pad[layer.attn_rel_bias];
++        if (!padded) {
++            padded = ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0);
++        }
++        ggml_tensor * table = ggml_mul_mat(ctx0, padded, Rcur);
+ 
+         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+         table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+@@ -366,7 +415,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+         kq_b = ggml_cont(ctx0, ggml_permute(ctx0, kq_b, 2, 0, 1, 3));
+         cb(kq_b, "kq_b", il);
+ 
+-        sinks = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
++        ggml_tensor *& zeros = memo_sinks[n_head];
++        if (!zeros) {
++            zeros = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
++        }
++        sinks = zeros;
+ 
+         cur = build_attn(inp,
+                 nullptr, nullptr, nullptr,
+diff --git a/src/models/models.h b/src/models/models.h
+index b12642fb..4ad82e98 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2549,6 +2549,14 @@ struct llama_model_inkling2 : public llama_model_base {
+ 
+         ggml_tensor * inp_out_ids = nullptr;
+         ggml_tensor * tau         = nullptr; // log-scaled positions
++
++        // LOCAL (inkling-fuse): per-graph memos so repeated sub-expressions are built once
++        ggml_tensor * rms_unit(ggml_tensor * x);                                // rms_norm(x, 1e-6), memoized by x
++        ggml_tensor * block_stack(const std::vector<ggml_tensor *> & blocks);  // normed [b_{n-1}, ..., b_0] along dim 1
++        std::map<ggml_tensor *, ggml_tensor *> memo_rms;
++        std::map<std::vector<ggml_tensor *>, ggml_tensor *> memo_stack;
++        std::map<ggml_tensor *, ggml_tensor *> memo_pad;
++        std::map<int64_t, ggml_tensor *> memo_sinks;
+     };
+ 
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

@@ -1,0 +1,6 @@
+/llama.cpp/
+/gguf/
+*.kld
+._*
+.DS_Store
+__pycache__/
