@@ -132,11 +132,11 @@ number used in FINDINGS.md and in commit messages.
 Percentages are decode at short context, each measured against the build before it. Only the whole series is
 known to compile: the enum count is fixed in 0011, so the commits from 0005 to 0010 do not build on their own.
 
-## Credits and licences
+## Credits and licenses
 
 - Model: Thinking Machines, Inkling-2-Mini (Apache-2.0).
 - Quantization: unsloth (`Inkling-2-Mini-GGUF`, Mainline_Support UD-Q2_K_XL); imatrix: ggml-org.
-- Engine: [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT; its licence is in `patches/LICENSE-llama.cpp`).
+- Engine: [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT; its license is in `patches/LICENSE-llama.cpp`).
   The patches are modifications of llama.cpp.
 - This repository (scripts, docs, and the changes in `patches/`) is MIT, see [`LICENSE`](LICENSE). The patches
   are modifications of llama.cpp, so llama.cpp's own notice in `patches/LICENSE-llama.cpp` applies to them too.
