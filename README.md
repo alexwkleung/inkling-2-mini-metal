@@ -15,8 +15,16 @@ CPU reference implementations and pass `test-backend-ops`, but only Metal on a b
 
 ## Results
 
-Decode went from **13.2 to ~20.3 t/s** (+54%) at short context, against the merged upstream arch with the
-retyped file. (Day 1, before the retype, unsloth's file ran at 2.1 t/s: Metal had no NVFP4 matmul.) Kernels per token fell from 7,489 to 2,050.
+Against **plain llama.cpp today** (upstream at `BASE`, no patches, unsloth's file unmodified), interleaved on a
+freshly rebooted machine ([`bench/results/2026-12-02-stock-vs-recipe.txt`](bench/results/2026-12-02-stock-vs-recipe.txt)):
+
+| | decode (tg64) | prefill (pp512) |
+|---|---|---|
+| stock llama.cpp + unsloth's file | 12.9 t/s | 91.9 t/s |
+| **this recipe** | **20.3 t/s (1.58x)** | **169.3 t/s (1.84x)** |
+
+Kernels per token fell from 7,489 to 2,050. (On day 1, 2026-11-20, unsloth's file ran at 2.1 t/s: Metal had no
+NVFP4 matmul yet. Upstream has since added one, so stock now runs at the speed above.)
 Mean KL against the ggml-org Q8_0 reference is **0.0698**, against 0.0695 for unsloth's file as shipped, so
 the speed-up costs no measurable quality.
 
@@ -100,7 +108,7 @@ Watch `sysctl kern.memorystatus_level`: single digits mean nothing else will run
 | `make-gguf.sh` | `fetch` the published GGUF, or `build` it: `tools/retype-nvfp4.py`, then `llama-quantize` with `quant/a6c16.tensors` |
 | `serve.sh` | llama-server with the settings used in practice |
 | `extras/com.local.iogpu-wired-limit.plist` | LaunchDaemon that raises the GPU wired limit to 14 GiB at boot |
-| `tools/retype-nvfp4.py` | NVFP4 → IQ4_NL in place (same 4.5 bpw and byte offsets; Metal's NVFP4 matmul is 33% slower) |
+| `tools/retype-nvfp4.py` | NVFP4 → IQ4_NL in place (same 4.5 bpw and byte offsets). Needed on day 1; with upstream's native NVFP4 kernel it is now worth ~2.5% prefill and nothing measurable at decode, but a6c16 is built on it |
 | `tools/recipe.py` | writes an anchored per-tensor `--tensor-type-file` that pins every tensor and applies overrides |
 | `tools/ink-bytes.py` | bytes read per token and ideal ms/token from per-type op rates; prices a quant before you build it |
 | `bench/bench-ab.sh` | ABBAABBA decode A/B with cooldowns |

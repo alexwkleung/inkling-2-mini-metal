@@ -45,8 +45,20 @@ overlap. The patch table in the README gives per-patch effects. In summary:
 
 The 13.21 → 14.18 pair is one interleaved A/B. Each later row's gain also comes from its own interleaved A/B
 (README patch table), but the absolute numbers in this column were measured in different sessions and machine
-states, so they are indicative only. Stock upstream at BASE running unsloth's unmodified file (native NVFP4 on
-Metal) has not been measured.
+states, so they are indicative only.
+
+**Against stock, measured 2026-12-02** (post-reboot, swap 0, Chrome/Nori closed; interleaved SRPPRSSRPPRS, 45 s
+cooldowns; `bench/baseline-vs-stock.sh`, raw in `bench/results/2026-12-02-stock-vs-recipe.txt`):
+
+| arm | decode tg64, 4 runs | mean | prefill pp512 |
+|---|---|---|---|
+| S: upstream at BASE, unpatched, unsloth's file unmodified (native NVFP4) | 13.73 / 12.69 / 12.55 / 12.65 | 12.9 | 91.9 |
+| R: upstream at BASE, unpatched, NVFP4 retyped | 12.81 / 12.97 / 12.85 / 13.14 | 12.9 | 94.2 |
+| P: BASE + patches, a6c16 | 20.25 / 20.39 / 20.36 / 20.32 | **20.3** | **169.3** |
+
+The recipe is **1.58x** stock at decode and **1.84x** at prefill (ranges disjoint). S and R tie at decode (ranges
+overlap): upstream's native NVFP4 kernel, 33% slower than IQ4_NL as a single op, is ~4% of the token, so it does not
+show end to end. P matches the 2026-11-23 clean figure (20.3).
 
 Prefill (pp512, ub 256): ~152 → **~165 t/s**. At 23k context a cold prompt went from 72 to 108 t/s, mostly
 because REL_MASK removed an n_kv × n_tokens × n_head F32 bias tensor (~590 MB per global layer).
@@ -60,7 +72,7 @@ to the original graph gives 0.0025), because 48 applications amplify summation-o
 
 | change | tensors | why | cost |
 |---|---|---|---|
-| NVFP4 → IQ4_NL (`ffn_down_exps`) | 11 | Metal had no NVFP4 matmul (CPU fallback: 2.1 t/s). Upstream's later native NVFP4 kernel is **33% slower** than IQ4_NL at this shape | 7.5% rel. RMS error on those tensors; end-to-end KL unchanged |
+| NVFP4 → IQ4_NL (`ffn_down_exps`) | 11 | Metal had no NVFP4 matmul (CPU fallback: 2.1 t/s). Upstream's later native NVFP4 kernel is 33% slower than IQ4_NL as a single op, but end to end stock decode ties (12.9 vs 12.9) and the retype gains ~2.5% prefill | 7.5% rel. RMS error on those tensors; end-to-end KL unchanged |
 | attention Q8_0 → Q6_K | 86 | bandwidth, −84 MiB | KL 0.0071 vs the retyped file |
 | loop controllers F32 → F16 | 144 | the values are bf16, so f16 holds them exactly | 0 (KL identical to every digit) |
 
@@ -94,7 +106,7 @@ next-token logprobs, not by greedy text: two fresh prefills at temperature 0 alr
 | Q2_K gate_up | +0.83 GiB; does not fit 24k |
 | repacked IQ2_S weight layout | speed-of-light prototype −9% on IQ2_S = ~1.5% of decode |
 | faster q8_0 FA (GQA grouping, aligned loads, smem staging) | all slower or flat |
-| native NVFP4 (upstream #32825) | 33% slower than the IQ4_NL retype |
+| native NVFP4 (upstream #32825) instead of the retype | 33% slower as a single op; ties end to end at decode, −2.5% prefill |
 | chunked Metal command commit (#32947) | −1% |
 | DASLab GSQ-RCO quants | Q2_K_XL KL 0.0786 (worse than 0.0698); IQ2_S +5% decode for +68% KL |
 | speculative decoding (DSpark drafter) | ~1.0x: small-batch MoE verify costs ~2x per 3 tokens |
