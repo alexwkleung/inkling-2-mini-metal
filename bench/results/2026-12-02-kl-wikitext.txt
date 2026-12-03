@@ -1,0 +1,50 @@
+# 2026-12-02 19:01:51 reference: Q8_0, stock, CPU
+0.55.580.655 I perplexity: saving all logits to /Volumes/SanDisk/llm-models/gguf/Inkling-2-Mini/kld/wikitext-run/q8ref-wikitext.kld
+0.55.580.669 I perplexity: tokenizing the input ..
+0.56.141.271 I perplexity: tokenization took 560.597 ms
+0.56.141.434 I perplexity: calculating perplexity over 6 chunks, n_ctx=2048, batch_size=512, n_seq=1
+6.51.502.416 I perplexity: 355.27 seconds per pass - ETA 35.52 minutes
+48.23.764.762 I Final estimate: PPL = 6.0552 +/- 0.18465
+         11986616320  maximum resident set size
+exit 0
+# 2026-12-02 19:50:46 arm patched-a6c16
+exit 0
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+Mean PPL(Q)                   :   6.327392 ±   0.193134
+Mean PPL(Q)/PPL(base)         :   1.045701 ±   0.005176
+Mean PPL(Q)-PPL(base)         :   0.276533 ±   0.031908
+Mean    KLD:   0.063265 ±   0.001815
+99.0%   KLD:   0.634910
+Median  KLD:   0.028231
+Same top p: 89.883 ± 0.385 %
+# 2026-12-02 19:53:03 arm stock-unsloth
+exit 0
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+Mean PPL(Q)                   :   6.307726 ±   0.192644
+Mean PPL(Q)/PPL(base)         :   1.042451 ±   0.005028
+Mean PPL(Q)-PPL(base)         :   0.256866 ±   0.030973
+Mean    KLD:   0.061133 ±   0.001751
+99.0%   KLD:   0.607582
+Median  KLD:   0.027450
+Same top p: 90.062 ± 0.382 %
+# 2026-12-02 19:56:46 arm stock-a6c16
+exit 0
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+Mean PPL(Q)                   :   6.329714 ±   0.193227
+Mean PPL(Q)/PPL(base)         :   1.046085 ±   0.005202
+Mean PPL(Q)-PPL(base)         :   0.278855 ±   0.032078
+Mean    KLD:   0.063459 ±   0.001824
+99.0%   KLD:   0.632459
+Median  KLD:   0.028011
+Same top p: 89.850 ± 0.385 %
+# 2026-12-02 20:00:29 arm patched-a6c16-kvq8
+exit 0
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+Mean PPL(Q)                   :   6.319724 ±   0.192849
+Mean PPL(Q)/PPL(base)         :   1.044434 ±   0.005189
+Mean PPL(Q)-PPL(base)         :   0.268864 ±   0.031922
+Mean    KLD:   0.063457 ±   0.001846
+99.0%   KLD:   0.635623
+Median  KLD:   0.028098
+Same top p: 90.062 ± 0.382 %
+# 2026-12-02 20:02:29 done

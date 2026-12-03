@@ -25,8 +25,18 @@ freshly rebooted machine ([`bench/results/2026-12-02-stock-vs-recipe.txt`](bench
 
 Kernels per token fell from 7,489 to 2,050. (On day 1, 2026-11-20, unsloth's file ran at 2.1 t/s: Metal had no
 NVFP4 matmul yet. Upstream has since added one, so stock now runs at the speed above.)
-Mean KL against the ggml-org Q8_0 reference is **0.0698**, against 0.0695 for unsloth's file as shipped, so
-the speed-up costs no measurable quality.
+Quality, as mean KL divergence from ggml-org's Q8_0 on wikitext-2 (lower is better;
+[`bench/results/2026-12-02-kl-wikitext.txt`](bench/results/2026-12-02-kl-wikitext.txt)):
+
+| | mean KL | same top token | PPL |
+|---|---|---|---|
+| Q8_0 reference | — | — | 6.055 |
+| unsloth's file, stock llama.cpp | 0.0611 ± 0.0018 | 90.1% | 6.308 |
+| **a6c16, this recipe** | **0.0633 ± 0.0018** | 89.9% | 6.327 |
+| a6c16, stock llama.cpp | 0.0635 | 89.9% | 6.330 |
+
+The patches cost no quality (patched and stock score the same file alike). The three re-types in a6c16 cost
+~0.002 KL, about one error bar, against the 2-bit quantization's own ~0.06.
 
 ### What to expect: numbers by regime
 
