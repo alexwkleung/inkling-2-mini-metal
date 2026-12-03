@@ -15,7 +15,8 @@ CPU reference implementations and pass `test-backend-ops`, but only Metal on a b
 
 ## Results
 
-Decode went from **13.15 to ~20.3 t/s** (+54%) at short context. Kernels per token fell from 7,489 to 2,050.
+Decode went from **13.2 to ~20.3 t/s** (+54%) at short context, against the merged upstream arch with the
+retyped file. (Day 1, before the retype, unsloth's file ran at 2.1 t/s: Metal had no NVFP4 matmul.) Kernels per token fell from 7,489 to 2,050.
 Mean KL against the ggml-org Q8_0 reference is **0.0698**, against 0.0695 for unsloth's file as shipped, so
 the speed-up costs no measurable quality.
 

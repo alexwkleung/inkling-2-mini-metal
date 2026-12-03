@@ -15,7 +15,7 @@ context unless stated.
 - Per token it reads **~2.6 GiB**, since the looped core re-reads its weights 3x. This is the model's basic
   problem on a 100 GB/s machine. It was built for 32 GB+ Macs.
 
-## Where the time went (start: 13.15 t/s, 76 ms/token)
+## Where the time went (start: ~13.2 t/s, ~76 ms/token)
 
 - Ideal matmul-only time from per-type op rates at Inkling's own shapes (`tools/ink-bytes.py`): **56 ms**
   (experts 29.3, always-on 18.6, head 4.6, loop controllers 2.8, router 0.7). The remaining **~20 ms (26%)
@@ -33,13 +33,20 @@ overlap. The patch table in the README gives per-patch effects. In summary:
 
 | date | stage | decode t/s | kernels/token |
 |---|---|---|---|
-| 2026-11-21 | upstream + unsloth file (retyped) | 13.15 | 7,489 |
+| 2026-11-20 | day 1: unsloth file on the draft-PR build; NVFP4 experts fall back to the CPU (Metal had no NVFP4 matmul) | 2.1 | — |
+| 2026-11-20 | same, NVFP4 retyped to IQ4_NL (`tools/retype-nvfp4.py`) | 13.75 | — |
+| 2026-11-21 | merged upstream arch (`inkling2_loop`) + #32704, retyped file | 13.21 | 7,489 |
 | 2026-11-21 | + graph dedupe (0008) | 14.18 | 6,150 |
 | 2026-11-21 | + a6c16 file + LOOP_CTRL/DEPTH_MIX/REL_MASK/SHORT_CONV (0012–0014) | ~17.65 | 3,385 |
 | 2026-11-21 | + IQ mat-vec lane split (0015) | ~18.4 | — |
 | 2026-11-22 | + checkpoints at tool/assistant message starts (0017; prefill tokens, not decode) | — | — |
 | 2026-11-23 | + rebase onto BASE (neutral), SITU/CLIP, conv-state, ctrl v2, scale fold, SIGMUL (0018–0022) | **~20.3** | **2,050** |
 | 2026-12-02 | upstream changes since BASE re-checked; none help on M2 (see Closed) | — | — |
+
+The 13.21 → 14.18 pair is one interleaved A/B. Each later row's gain also comes from its own interleaved A/B
+(README patch table), but the absolute numbers in this column were measured in different sessions and machine
+states, so they are indicative only. Stock upstream at BASE running unsloth's unmodified file (native NVFP4 on
+Metal) has not been measured.
 
 Prefill (pp512, ub 256): ~152 → **~165 t/s**. At 23k context a cold prompt went from 72 to 108 t/s, mostly
 because REL_MASK removed an n_kv × n_tokens × n_head F32 bias tensor (~590 MB per global layer).
