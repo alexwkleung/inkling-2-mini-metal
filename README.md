@@ -69,8 +69,8 @@ Use the bench numbers to compare builds, and the last row to plan sessions.
 ./make-gguf.sh             # download a6c16 (8.4 GiB) and verify its sha256
                            # (or: ./make-gguf.sh build  -> rebuild it from unsloth's file; byte-identical,
                            #  same sha256 -- verified 2026-12-02, ~8 min, ~26 GiB peak disk)
-./serve.sh                 # 32k ctx, q8_0 KV, checkpoints on; OpenAI API on 127.0.0.1:8080
-EFFORT=low ./serve.sh      # recommended: fewer reasoning tokens per turn (template default is 0.9 = high)
+./serve.sh                 # 32k ctx, q8_0 KV, checkpoints on, reasoning effort low; OpenAI API on 127.0.0.1:8080
+EFFORT= ./serve.sh         # the template's own default effort instead (0.9 = high)
 ```
 
 Requirements:
@@ -88,7 +88,7 @@ Requirements:
 use, even with other apps open, and it is `serve.sh`'s default. 64k loads but is not recommended: see
 [GPU memory limit](#gpu-memory-limit).
 
-**Reasoning effort: `low` is recommended** (`EFFORT=low`). The chat template defaults to 0.9 (high). In real
+**Reasoning effort: `low` is recommended, and `serve.sh` uses it by default.** The chat template's own default is 0.9 (high). In real
 multi-hour agent sessions, `low` overthought less and got further through tasks, and at ~8–20 t/s every reasoning
 token is decode time you wait for. This is from daily use, not a benchmark: a small quality cost on hard problems is
 possible but unmeasured. Even the minimum does not fully turn reasoning off (model card). Without `serve.sh`, pass

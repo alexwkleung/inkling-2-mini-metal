@@ -7,7 +7,8 @@
 #   KVQ=1      q8_0 KV cache. Use it above ~24k: no measurable KL cost, -2.7% decode at short ctx,
 #              and 32k fits at ~11.1 GiB wired vs 11.7 for f16 (FINDINGS.md, step 5). Default on.
 #   EFFORT     reasoning effort: none|minimal|low|medium|high|xhigh|max or a float in [0, 0.99].
-#              Template default 0.9 (high). Anything else makes the template raise.
+#              Default here: low (recommended, see README). EFFORT= (empty) passes nothing, so the template's
+#              own default applies (0.9 = high). Anything else makes the template raise.
 #   CKPT=1     checkpoints at tool/assistant message starts (patch 0017): fewer re-prefilled tokens when an
 #              agent harness drops older tool results. ~89 MiB per checkpoint, CKPT_N of them. Default on.
 #   PORT NP CACHE_RAM TEMP TOPP TOPK
@@ -23,8 +24,9 @@ KV=(); [ "${KVQ:-1}" = 1 ] && KV=(-ctk q8_0 -ctv q8_0)
 if [ "${CKPT:-1}" = 1 ]; then
   export LLAMA_CKPT_ALL_MSGS=1 LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT=1024 LLAMA_ARG_CTX_CHECKPOINTS="${CKPT_N:-12}"
 fi
+EFFORT="${EFFORT-low}"   # unset -> low; set but empty -> template default
 EFF=()
-if [ -n "${EFFORT:-}" ]; then
+if [ -n "$EFFORT" ]; then
   if [[ "$EFFORT" =~ ^[0-9.]+$ ]]; then EFF=(--chat-template-kwargs "{\"reasoning_effort\":$EFFORT}")
   else EFF=(--chat-template-kwargs "{\"reasoning_effort\":\"$EFFORT\"}"); fi
 fi
