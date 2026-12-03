@@ -70,13 +70,19 @@ Use the bench numbers to compare builds, and the last row to plan sessions.
                            # (or: ./make-gguf.sh build  -> rebuild it from unsloth's file; byte-identical,
                            #  same sha256 -- verified 2026-12-02, ~8 min, ~26 GiB peak disk)
 ./serve.sh                 # 32k ctx, q8_0 KV, checkpoints on; OpenAI API on 127.0.0.1:8080
-EFFORT=low ./serve.sh      # fewer reasoning tokens per turn (template default is 0.9 = high)
+EFFORT=low ./serve.sh      # recommended: fewer reasoning tokens per turn (template default is 0.9 = high)
 ```
 
 Needs: Xcode command-line tools, cmake, Python 3 with numpy (for `make-gguf.sh build` only), and the `hf` CLI.
 **Context: 32k is the recommended maximum on a 16 GB Mac.** It is the highest setting that stays comfortable in daily
 use, even with other apps open, and it is `serve.sh`'s default. 64k loads but is not recommended: see
 [GPU memory limit](#gpu-memory-limit).
+
+**Reasoning effort: `low` is recommended** (`EFFORT=low`). The chat template defaults to 0.9 (high). In real
+multi-hour agent sessions, `low` overthought less and got further through tasks, and at ~8–20 t/s every reasoning
+token is decode time you wait for. This is from daily use, not a benchmark: a small quality cost on hard problems is
+possible but unmeasured. Even the minimum does not fully turn reasoning off (model card). Without `serve.sh`, pass
+`--chat-template-kwargs '{"reasoning_effort":"low"}'` to llama-server.
 
 ## GPU memory limit
 
