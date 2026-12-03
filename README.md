@@ -152,6 +152,14 @@ number used in FINDINGS.md and in commit messages.
 Percentages are decode at short context, each measured against the build before it. Only the whole series is
 known to compile: the enum count is fixed in 0011, so the commits from 0005 to 0010 do not build on their own.
 
+## Support
+
+If this is useful to you, you can [buy me a coffee on Ko-fi](https://ko-fi.com/U6U21EB7NZ). It goes toward local
+hardware for quantizing and testing larger models. I also build [Reika](https://github.com/alexwkleung/reika), a
+coding agent designed for small local models.
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/U6U21EB7NZ)
+
 ## Credits and licenses
 
 - Model: Thinking Machines, Inkling-2-Mini (Apache-2.0).
