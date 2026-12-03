@@ -123,7 +123,7 @@ number used in FINDINGS.md and in commit messages.
 | # | historical | what | effect |
 |---|---|---|---|
 | 0001 | 0008 | graph dedupe (memoized depth-mix stack, `clip` as l2_norm, shared mask cast) | 7,489 → 6,150 kernels; +7.4% decode |
-| 0002 | 0009 | `GGML_METAL_PROFILE=1|2` per-op GPU profiler | off unless set |
+| 0002 | 0009 | `GGML_METAL_PROFILE=1` (or `=2`): per-op GPU profiler | off unless set |
 | 0003 | 0010 | base-M2 FA vec tuning rows, dk 128 | −9% to −16% FA time (f16) |
 | 0004 | 0011 | `INK_PERF=1` perf cases at Inkling's shapes (test-backend-ops) | tests only |
 | 0005 | 0012 | `GGML_OP_INK_LOOP_CTRL`, plus `INK_QUANT_LOOP_CTRL` in llama-quantize | +10–14% (with a6c16) |
