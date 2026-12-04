@@ -85,8 +85,8 @@ Requirements:
 | ~10 GiB disk (~26 GiB peak for `make-gguf.sh build`) | build tree + model | — |
 
 **Context: 32k is the recommended maximum on a 16 GB Mac.** It is the highest setting that stays comfortable in daily
-use, even with other apps open, and it is `serve.sh`'s default. 64k loads but is not recommended: see
-[GPU memory limit](#gpu-memory-limit).
+use, even with other apps open, and it is `serve.sh`'s default. 64k works with a q4_0 KV cache and 2 checkpoints, but
+a fresh 60k prompt takes ~13–15 min to prefill: see [GPU memory limit](#gpu-memory-limit).
 
 **Reasoning effort: `low` is recommended, and `serve.sh` uses it by default.** The chat template's own default is 0.9 (high). In real
 multi-hour agent sessions, `low` overthought less and got further through tasks, and at ~8–20 t/s every reasoning
@@ -105,7 +105,8 @@ It is a ceiling, not a reservation: nothing is held while no model is loaded.
 | 24k (f16) | 11.42 GiB, 23k filled | probably, but not tested at the default | fine; f16 is ~2.7% faster at short context: `KVQ=0 ./serve.sh 24576` |
 | 32k (f16) | 11.70 GiB peak, filled | probably, but not tested at the default | works, but q8_0 is better here on every axis (FINDINGS) |
 | 32k (q8_0) | 11.07 GiB peak, filled | probably (under ~12.7 GB), but not tested at the default | **recommended**: comfortable, even with other apps open |
-| 64k (q8_0) | ~12.4 GiB empty, up to ~13.4 with checkpoints | **no** | **not recommended**: at the 14 GiB wall; needs the raised limit, a fresh reboot and other apps closed, and a fresh ~60k prompt takes ~13–15 min to prefill |
+| 64k (q8_0) | 12.17 GiB empty (fresh boot), up to ~13.2 with 12 checkpoints | **no** | **not recommended**: near the 14 GiB wall; needs the raised limit, a fresh reboot and other apps closed |
+| 64k (q4_0, 2 checkpoints) | 11.60 GiB empty (fresh boot), ~11.8 with checkpoints (not measured filled) | **no** | possible: the same peak as 32k q8_0 with 12 checkpoints, for KL +0.003 over q8_0 (FINDINGS). `KVQ=q4_0 CKPT_N=2 ./serve.sh 65536`. A fresh ~60k prompt still takes ~13–15 min to prefill |
 
 ```sh
 # one session (resets at reboot)

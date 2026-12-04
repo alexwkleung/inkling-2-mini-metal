@@ -4,8 +4,10 @@
 # env:
 #   GGUF       model file (default ./gguf/Inkling-2-Mini-a6c16.gguf)
 #   LLAMA_BIN  llama-server (default ./llama.cpp/build/bin/llama-server)
-#   KVQ=1      q8_0 KV cache. Use it above ~24k: no measurable KL cost, -2.7% decode at short ctx,
-#              and 32k fits at ~11.1 GiB wired vs 11.7 for f16 (FINDINGS.md, step 5). Default on.
+#   KVQ=1      q8_0 KV cache. Use it above ~24k: KL 0.0019 vs f16 at 32k, -2.7% decode at short ctx,
+#              and 32k fits at ~11.1 GiB wired vs 11.7 for f16 (FINDINGS.md, "Context and KV"). Default on.
+#              KVQ=q4_0 (or any -ctk type): -0.57 GiB at 64k, KL 0.0048 vs f16 at 32k, same decode speed.
+#              KVQ=0 = f16.
 #   EFFORT     reasoning effort: none|minimal|low|medium|high|xhigh|max or a float in [0, 0.99].
 #              Default here: low (recommended, see README). EFFORT= (empty) passes nothing, so the template's
 #              own default applies (0.9 = high). Anything else makes the template raise.
@@ -20,7 +22,7 @@ LLAMA_BIN="${LLAMA_BIN:-$HERE/llama.cpp/build/bin/llama-server}"
 CTX="${1:-32768}"; UB="${2:-256}"
 [ -s "$GGUF" ] || { echo "missing $GGUF (./make-gguf.sh)" >&2; exit 1; }
 [ -x "$LLAMA_BIN" ] || { echo "missing $LLAMA_BIN (./build.sh)" >&2; exit 1; }
-KV=(); [ "${KVQ:-1}" = 1 ] && KV=(-ctk q8_0 -ctv q8_0)
+KVQ="${KVQ:-1}"; KV=(); case "$KVQ" in 0) ;; 1) KV=(-ctk q8_0 -ctv q8_0) ;; *) KV=(-ctk "$KVQ" -ctv "$KVQ") ;; esac
 if [ "${CKPT:-1}" = 1 ]; then
   export LLAMA_CKPT_ALL_MSGS=1 LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT=1024 LLAMA_ARG_CTX_CHECKPOINTS="${CKPT_N:-12}"
 fi

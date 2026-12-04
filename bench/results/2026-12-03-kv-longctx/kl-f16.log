@@ -1,0 +1,51 @@
+0.00.522.089 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.01.277.208 I cmn          init: llama threadpool init, n_threads = 4
+0.01.367.815 I 
+0.01.367.838 I system_info: n_threads = 4 (n_threads_batch = 4) / 8 | MTL : EMBED_LIBRARY = 1 | CPU : NEON = 1 | ARM_FMA = 1 | FP16_VA = 1 | MATMUL_INT8 = 1 | DOTPROD = 1 | ACCELERATE = 1 | REPACK = 1 | 
+0.02.008.329 I kl_divergence: computing over 2 chunks, n_ctx=32768, batch_size=512, n_seq=1
+5.42.508.042 I kl_divergence: 340.51 seconds per pass - ETA 11.35 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       1.3127 ±    0.0115       0.00005 ±    0.00005      -0.00000 ±    0.00000     0.000 ±  0.000 %    100.000 ±  0.000 %
+   2       1.3940 ±    0.0093       0.00011 ±    0.00009       0.00000 ±    0.00000     0.000 ±  0.000 %    100.000 ±  0.000 %
+
+====== Perplexity statistics ======
+Mean PPL(Q)                   :   1.393998 ±   0.009314
+Mean PPL(base)                :   1.393850 ±   0.009302
+Cor(ln(PPL(Q)), ln(PPL(base))):  99.99%
+Mean ln(PPL(Q)/PPL(base))     :   0.000106 ±   0.000085
+Mean PPL(Q)/PPL(base)         :   1.000106 ±   0.000085
+Mean PPL(Q)-PPL(base)         :   0.000148 ±   0.000119
+
+====== KL divergence statistics ======
+Mean    KLD:   0.000000 ±   0.000000
+Maximum KLD:   0.000069
+99.9%   KLD:   0.000046
+99.0%   KLD:   0.000025
+95.0%   KLD:   0.000007
+90.0%   KLD:   0.000001
+Median  KLD:   0.000000
+10.0%   KLD:  -0.000001
+ 5.0%   KLD:  -0.000006
+ 1.0%   KLD:  -0.000024
+ 0.1%   KLD:  -0.000044
+Minimum KLD:  -0.000060
+
+====== Token probability statistics ======
+Mean    Δp: -0.000 ± 0.000 %
+Maximum Δp:  0.006%
+99.9%   Δp:  0.004%
+99.0%   Δp:  0.001%
+95.0%   Δp:  0.000%
+90.0%   Δp:  0.000%
+75.0%   Δp:  0.000%
+Median  Δp:  0.000%
+25.0%   Δp:  0.000%
+10.0%   Δp:  0.000%
+ 5.0%   Δp:  0.000%
+ 1.0%   Δp: -0.001%
+ 0.1%   Δp: -0.003%
+Minimum Δp: -0.006%
+RMS Δp    :  0.000 ± 0.000 %
+Same top p: 100.000 ± 0.000 %
+
