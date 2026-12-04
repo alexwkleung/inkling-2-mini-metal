@@ -88,7 +88,7 @@ The expert tensors are unsloth's bytes, unchanged.
 
 ### Context and KV
 
-- **q8_0 KV has no measurable quality cost** (wikitext: 0.0635 vs 0.0633 f16) and costs −2.7% decode at short
+- **q8_0 KV has no measurable quality cost at short context** (wikitext, -c 2048: 0.0635 vs 0.0633 f16) and costs −2.7% decode at short
   context and nothing at depth. At 32k it is better on every axis: 11.07 GiB wired (f16 11.70), memory level
   min 11 (9), prefill 92 t/s (85). Use it above ~24k. q8_0 FA is only 3–7% slower than f16 in **time**; the
   "half the GB/s" figure is because it reads half the bytes.
@@ -96,7 +96,15 @@ The expert tensors are unsloth's bytes, unchanged.
   The first served setting was 16k f16; q8_0 at 32k replaced it once q8_0 measured free.
 - The depth cost is ~14–18 ms/token at 23k, mostly attention bandwidth: f16 FA already reaches ~87 GB/s.
 - Weights are wired after load, so serving does not read the GGUF again. Disk location only affects load time.
-- 64k with q8_0 KV starts at ~12.4 GiB wired. It runs, at the 14 GiB wall; reboot and close other apps first.
+- **Long context does show KV precision** (2026-12-03, `bench/kv-longctx.sh`, results in `bench/results/2026-12-03-kv-longctx/`).
+  Reference = a6c16 with f16 KV at -c 32768, 2 chunks of llama.cpp source, scored at positions 16k–32k:
+  f16 control 0.000000 (100% same top); **q8_0 0.0019** (99th pct 0.031, 99.25%); **q4_0 0.0048** (0.069, 98.77%).
+  Both are small against the weights' ~0.06–0.07, but the -c 2048 test above could not see them at all.
+  Decode (llama-bench tg64, f16/q8/q4/q4/q8/f16): depth 0 20.3/20.4, 19.8/19.8, 19.9/19.7; at depth 16k every arm
+  swings 11–16 t/s between runs, so no q4_0 penalty is visible.
+- 64k, load-only on a fresh boot (idle 1.45 GiB wired): q8_0 **12.17 GiB** wired, memory level 21; q4_0 **11.60**,
+  level 24 (−0.57 GiB). An earlier 12.4 GiB / level 5 was a machine already 3.4 GiB into swap. q4_0 with 2 checkpoints
+  peaks about where 32k q8_0 with 12 does, so that is the 64k setting; 32k stays on q8_0.
 
 ### Agent harness: checkpoints at every message start (0017)
 

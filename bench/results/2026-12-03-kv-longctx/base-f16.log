@@ -1,0 +1,12 @@
+0.00.478.016 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.09.201.203 I cmn          init: llama threadpool init, n_threads = 4
+0.09.310.586 I 
+0.09.310.762 I system_info: n_threads = 4 (n_threads_batch = 4) / 8 | MTL : EMBED_LIBRARY = 1 | CPU : NEON = 1 | ARM_FMA = 1 | FP16_VA = 1 | MATMUL_INT8 = 1 | DOTPROD = 1 | ACCELERATE = 1 | REPACK = 1 | 
+0.09.339.411 I perplexity: saving all logits to /Volumes/SanDisk/llm-models/gguf/Inkling-2-Mini/kld/longctx/f16-base.kld
+0.09.339.422 I perplexity: tokenizing the input ..
+0.09.736.384 I perplexity: tokenization took 396.955 ms
+0.09.736.528 I perplexity: calculating perplexity over 2 chunks, n_ctx=32768, batch_size=512, n_seq=1
+4.59.104.970 I perplexity: 287.90 seconds per pass - ETA 9.58 minutes
+[1]1.3127,[2]1.3940,
+15.19.078.736 I Final estimate: PPL = 1.3940 +/- 0.00931
+

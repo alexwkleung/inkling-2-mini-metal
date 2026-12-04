@@ -1,0 +1,4 @@
+idle wired MiB: 1454 level 89
+KVQ=1 loaded: wired MiB 12167 level 21
+idle (before q4_0) wired MiB: 1456 level 88
+KVQ=q4_0 loaded: wired MiB 11600 level 24

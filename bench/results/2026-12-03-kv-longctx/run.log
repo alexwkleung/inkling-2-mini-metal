@@ -1,0 +1,56 @@
+[17:57:49] memorystatus_level=88 swap=0.00M
+[18:13:10] cooldown 120s
+[18:15:10] memorystatus_level=88 swap=511.31M
+== f16
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+Mean    KLD:   0.000000 ±   0.000000
+99.0%   KLD:   0.000025
+Median  KLD:   0.000000
+Same top p: 100.000 ± 0.000 %
+[18:31:11] cooldown 120s
+[18:33:11] memorystatus_level=89 swap=372.94M
+== q8_0
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+Mean    KLD:   0.001901 ±   0.000062
+99.0%   KLD:   0.030890
+Median  KLD:   0.000018
+Same top p: 99.252 ± 0.048 %
+[18:49:00] cooldown 120s
+[18:51:00] memorystatus_level=89 swap=406.56M
+== q4_0
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+Mean    KLD:   0.004804 ±   0.000216
+99.0%   KLD:   0.068670
+Median  KLD:   0.000043
+Same top p: 98.770 ± 0.061 %
+[19:06:58] cooldown 120s
+[19:08:59] memorystatus_level=89 swap=456.75M
+== 1 f16
+| inkling2_loop ?B Q6_K          |   8.37 GiB |    26.07 B | MTL,BLAS   |       4 |      256 |   1 |            tg64 |         20.31 ± 0.03 |
+| inkling2_loop ?B Q6_K          |   8.37 GiB |    26.07 B | MTL,BLAS   |       4 |      256 |   1 |   tg64 @ d16384 |         12.70 ± 0.73 |
+[19:11:18] cooldown 120s
+[19:13:18] memorystatus_level=89 swap=384.75M
+== 2 q8_0
+| inkling2_loop ?B Q6_K          |   8.37 GiB |    26.07 B | MTL,BLAS   |       4 |      256 |   q8_0 |   q8_0 |   1 |            tg64 |         19.81 ± 0.01 |
+| inkling2_loop ?B Q6_K          |   8.37 GiB |    26.07 B | MTL,BLAS   |       4 |      256 |   q8_0 |   q8_0 |   1 |   tg64 @ d16384 |         14.95 ± 0.20 |
+[19:15:30] cooldown 120s
+[19:17:30] memorystatus_level=89 swap=376.75M
+== 3 q4_0
+| inkling2_loop ?B Q6_K          |   8.37 GiB |    26.07 B | MTL,BLAS   |       4 |      256 |   q4_0 |   q4_0 |   1 |            tg64 |         19.87 ± 0.09 |
+| inkling2_loop ?B Q6_K          |   8.37 GiB |    26.07 B | MTL,BLAS   |       4 |      256 |   q4_0 |   q4_0 |   1 |   tg64 @ d16384 |         11.25 ± 0.20 |
+[19:19:59] cooldown 120s
+[19:21:59] memorystatus_level=89 swap=376.75M
+== 4 q4_0
+| inkling2_loop ?B Q6_K          |   8.37 GiB |    26.07 B | MTL,BLAS   |       4 |      256 |   q4_0 |   q4_0 |   1 |            tg64 |         19.73 ± 0.15 |
+| inkling2_loop ?B Q6_K          |   8.37 GiB |    26.07 B | MTL,BLAS   |       4 |      256 |   q4_0 |   q4_0 |   1 |   tg64 @ d16384 |         14.93 ± 0.17 |
+[19:24:12] cooldown 120s
+[19:26:12] memorystatus_level=89 swap=368.75M
+== 5 q8_0
+| inkling2_loop ?B Q6_K          |   8.37 GiB |    26.07 B | MTL,BLAS   |       4 |      256 |   q8_0 |   q8_0 |   1 |            tg64 |         19.84 ± 0.03 |
+| inkling2_loop ?B Q6_K          |   8.37 GiB |    26.07 B | MTL,BLAS   |       4 |      256 |   q8_0 |   q8_0 |   1 |   tg64 @ d16384 |         11.43 ± 0.54 |
+[19:28:42] cooldown 120s
+[19:30:42] memorystatus_level=89 swap=360.75M
+== 6 f16
+| inkling2_loop ?B Q6_K          |   8.37 GiB |    26.07 B | MTL,BLAS   |       4 |      256 |   1 |            tg64 |         20.37 ± 0.09 |
+| inkling2_loop ?B Q6_K          |   8.37 GiB |    26.07 B | MTL,BLAS   |       4 |      256 |   1 |   tg64 @ d16384 |         16.04 ± 0.37 |
+[19:32:53] cooldown 120s
