@@ -1,3 +1,5 @@
+![Inkling-2-Mini on a 16 GB M2 MacBook Air](assets/banner.webp)
+
 # Inkling-2-Mini recipe for a 16 GB M2 MacBook Air
 
 A reproducible recipe for running Thinking Machines' **Inkling-2-Mini** (looped MoE, 26.2B total / 3.4B
